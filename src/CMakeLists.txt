@@ -22,6 +22,7 @@ set (SOURCES
   Server.cpp
   Connection.cpp
   SSLConnection.cpp
+  WriteQueue.cpp
   ConnectionWorker.cpp
   AccessController.cpp
 )
