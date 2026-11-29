@@ -84,6 +84,33 @@ void Server::start() {
     _initSSL();
   }
 
+  RedisMsgCallback cb = [&](const std::string& pattern, const std::string& topic, const std::string& msg) {
+    // Calculate publish delay.
+    if (topic == "$metrics$/system_unixtime") {
+      try {
+        auto j  = nlohmann::json::parse(msg);
+        auto ts = stol(static_cast<std::string>(j["message"]), nullptr, 10);
+        ;
+        auto diff                       = Util::getTimeSinceEpoch() - ts;
+        _metrics.redis_publish_delay_ms = (diff < 0) ? 0 : diff;
+        return;
+      } catch (...) {}
+
+      return;
+    }
+
+    // Ask the workers to publish the message to our clients.
+    publish(topic, msg);
+    _metrics.publish_count++;
+  };
+
+  // Connect to redis before any thread is started. If that fails, the
+  // exception can then end start() without leaving joinable threads behind.
+  _redis.psubscribe("*", cb);
+
+  // Instanciate KVStore.
+  _kv_store = std::make_unique<KVStore>(_config, _redis);
+
   // Start the connection workers.
   _connection_workers_lock.lock();
 
@@ -117,32 +144,6 @@ void Server::start() {
 
   _metrics.worker_count          = numWorkerThreads;
   _metrics.server_start_unixtime = Util::getTimeSinceEpoch();
-
-  RedisMsgCallback cb = [&](const std::string& pattern, const std::string& topic, const std::string& msg) {
-    // Calculate publish delay.
-    if (topic == "$metrics$/system_unixtime") {
-      try {
-        auto j  = nlohmann::json::parse(msg);
-        auto ts = stol(static_cast<std::string>(j["message"]), nullptr, 10);
-        ;
-        auto diff                       = Util::getTimeSinceEpoch() - ts;
-        _metrics.redis_publish_delay_ms = (diff < 0) ? 0 : diff;
-        return;
-      } catch (...) {}
-
-      return;
-    }
-
-    // Ask the workers to publish the message to our clients.
-    publish(topic, msg);
-    _metrics.publish_count++;
-  };
-
-  // Connect to redis.
-  _redis.psubscribe("*", cb);
-
-  // Instanciate KVStore.
-  _kv_store = std::make_unique<KVStore>(_config, _redis);
 
   // Add cache purge cronjob if cache functionality is enabled.
   if (config().get<bool>("enable_cache")) {
