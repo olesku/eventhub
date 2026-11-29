@@ -117,6 +117,10 @@ ssize_t SSLConnection::flushSendBuffer() {
 
   if (_write_buffer.empty()) {
     _disableEpollOut();
+
+    if (_is_shutdown_after_flush) {
+      shutdown();
+    }
   } else {
     _enableEpollOut();
   }

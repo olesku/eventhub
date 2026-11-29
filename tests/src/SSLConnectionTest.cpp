@@ -192,4 +192,24 @@ TEST_CASE("A TLS write interrupted by a full socket resumes after more data is q
   CHECK(received == first + second);
 }
 
+TEST_CASE("A TLS connection closes once a shutdown-after-flush has been sent", "[ssl]") {
+  TlsPair pair;
+  // Larger than the socket buffer, so it cannot all be sent at once.
+  const auto message = pattern(1024 * 1024, 'a');
+
+  pair.conn->write(message);
+  pair.conn->shutdownAfterFlush();
+  REQUIRE_FALSE(pair.conn->isShutdown());
+
+  std::string received;
+  for (int i = 0; i < 100000 && received.size() < message.size() && !pair.conn->isShutdown(); ++i) {
+    pair.receive(received);
+    pair.conn->flushSendBuffer();
+  }
+  pair.receive(received); // What was still in the socket when it closed.
+
+  CHECK(received == message);
+  CHECK(pair.conn->isShutdown());
+}
+
 } // namespace eventhub
