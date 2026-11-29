@@ -176,7 +176,7 @@ public:
   }
 
   void setFile(const std::string& fileName) { _cfgFile = fileName; };
-  void setLoadFromEnv(bool shouldLoad) { _loadEnv = true; }
+  void setLoadFromEnv(bool shouldLoad) { _loadEnv = shouldLoad; }
   void clearValues();
   void load();
 
@@ -190,7 +190,7 @@ private:
   std::stringstream _cfgStreamBuf;
   std::string _cfgFile;
 
-  bool _loadEnv;
+  bool _loadEnv = false;
   void _loadFromStream(std::istream& data, const std::string& path = "");
   void _loadFromFile(const std::string& path);
   void _loadFromEnv();
