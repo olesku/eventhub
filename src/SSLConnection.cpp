@@ -3,11 +3,9 @@
 #include <openssl/err.h>
 #include <openssl/ssl3.h>
 #include <spdlog/logger.h>
-#include <string.h>
 #include <algorithm>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include "Forward.hpp"
 #include "SSLConnection.hpp"
@@ -126,9 +124,12 @@ ssize_t SSLConnection::flushSendBuffer() {
   return sent;
 }
 
+/**
+ * Read one TLS record from the client and parse it.
+ * Each piece is parsed as soon as it is decrypted, so the read buffer never
+ * grows and the message size limit is left to the parsers.
+ */
 void SSLConnection::read() {
-  _read_buffer.clear();
-
   if (isShutdown()) {
     return;
   }
@@ -138,51 +139,27 @@ void SSLConnection::read() {
     return;
   }
 
-  std::size_t bytesRead = 0;
-  int ret          = 0;
-
+  // SSL_read decrypts a whole record, which can be larger than our buffer.
+  // epoll only knows about the socket, so what OpenSSL still holds has to be
+  // read now. Anything left in the socket causes a new event, which lets other
+  // connections on this worker have their turn first.
   do {
-    // If more read buffer capacity is required increase it by chunks of NET_READ_BUFFER_SIZE.
-    if ((bytesRead + NET_READ_BUFFER_SIZE) > _read_buffer.capacity()) {
-      std::size_t newCapacity = _read_buffer.capacity() + NET_READ_BUFFER_SIZE;
+    ERR_clear_error();
+    const int ret = SSL_read(_ssl.get(), _read_buffer.data(), static_cast<int>(_read_buffer.size()));
 
-      if (newCapacity > MAX_DATA_FRAME_SIZE + NET_READ_BUFFER_SIZE) {
-        LOG->error("Client {} exceeded max buffer size. Disconnecting.", getIP());
+    if (ret <= 0) {
+      const int err = SSL_get_error(_ssl.get(), ret);
+
+      // WANT_READ and WANT_WRITE only mean that we have to wait.
+      if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+        LOG->trace("read: SSL err: {} for client {}", Util::getSSLErrorString(err), getIP());
         shutdown();
-        return;
       }
-
-      // Retain data we have in the _read_buffer and copy it back after call to resize().
-      // We have to do this since resize() invalidates existing data.
-      std::vector<char> retain;
-      retain.resize(bytesRead);
-      memcpy(retain.data(), _read_buffer.data(), bytesRead);
-
-      LOG->trace("Resizing readbuffer for client {} to {}", getIP(), newCapacity);
-      _read_buffer.resize(newCapacity);
-      memcpy(_read_buffer.data(), retain.data(), bytesRead);
-    }
-
-    ret = SSL_read(_ssl.get(), _read_buffer.data() + bytesRead, NET_READ_BUFFER_SIZE);
-
-    if (ret > 0) {
-      bytesRead += ret;
-      continue;
-    }
-
-    int err = SSL_get_error(_ssl.get(), ret);
-    if (err == SSL_ERROR_ZERO_RETURN) {
-      // Client closed the connection.
-      shutdown();
-      return;
-    } else if (err == SSL_ERROR_SYSCALL) {
-      LOG->trace("OpenSSL read error: {} for client {}", Util::getSSLErrorString(ERR_get_error()), getIP());
-      shutdown();
       return;
     }
-  } while (ret > 0);
 
-  _parseRequest(bytesRead);
+    _parseRequest(ret);
+  } while (!isShutdown() && SSL_pending(_ssl.get()) > 0);
 }
 
 } // namespace eventhub
