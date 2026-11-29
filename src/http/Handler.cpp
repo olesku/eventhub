@@ -22,6 +22,17 @@
 
 namespace eventhub {
 namespace http {
+namespace {
+
+// RFC 6455 section 4.2.1: the value of the Upgrade header is matched without
+// regard to case, so "WebSocket" is as valid as "websocket".
+bool isWebSocketUpgrade(const Request& request) {
+  std::string upgrade = request.header("upgrade");
+  return Util::strToLower(upgrade) == "websocket";
+}
+
+} // namespace
+
 void Handler::handleRequest(HandlerContext&& ctx, const Request& request) {
   _handlePath(ctx, request);
 }
@@ -114,7 +125,7 @@ void Handler::_handlePath(HandlerContext& ctx, const Request& request) {
     }
 
     sse::Handler::handleRequest(ctx, request);
-  } else if (request.header("upgrade") == "websocket") {
+  } else if (isWebSocketUpgrade(request)) {
     _websocketHandshake(ctx, request);
   } else {
     _badRequest(ctx, "Invalid request.");
@@ -124,7 +135,7 @@ void Handler::_handlePath(HandlerContext& ctx, const Request& request) {
 
 bool Handler::_websocketHandshake(HandlerContext& ctx, const Request& request) {
   const auto secWsKey = request.header("sec-websocket-key");
-  if (request.header("upgrade").compare("websocket") != 0 || secWsKey.empty()) {
+  if (!isWebSocketUpgrade(request) || secWsKey.empty()) {
     _badRequest(ctx, "Invalid websocket request.");
     return false;
   }

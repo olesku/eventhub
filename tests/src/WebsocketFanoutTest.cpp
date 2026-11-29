@@ -91,11 +91,11 @@ std::string clientTextFrame(std::string_view payload, bool compressed) {
 }
 
 void upgrade(Config& cfg, Server& server, Worker& worker, const std::shared_ptr<CapturedConnection>& conn,
-             const std::string& extensionHeaders, bool compressed) {
+             const std::string& extensionHeaders, bool compressed, const std::string& upgradeValue = "websocket") {
   http::Parser parser({[&](const http::Request& request) {
     http::Handler::handleRequest(HandlerContext(cfg, &server, &worker, conn), request);
   }, {}});
-  const auto request = "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: upgrade\r\n"
+  const auto request = "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: " + upgradeValue + "\r\nConnection: upgrade\r\n"
                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n" +
                        extensionHeaders + "\r\n";
   parser.parse(request.data(), request.size());
@@ -203,6 +203,19 @@ TEST_CASE("WebSocket fanout shares compressed bytes across workers and topic mat
   first.getTopicManager()->publish("fanout/topic", nextEvent);
   second.getTopicManager()->publish("fanout/topic", nextEvent);
   CHECK(compressionCount.load() == before + 2);
+}
+
+TEST_CASE("The Upgrade header of a WebSocket handshake is matched without regard to case", "[websocket]") {
+  Config cfg(websocketConfig);
+  cfg.load();
+  Server server(cfg);
+  Worker worker(&server, 1);
+  sockaddr_in address{};
+
+  for (const auto* value : {"websocket", "WebSocket", "WEBSOCKET"}) {
+    auto conn = std::make_shared<CapturedConnection>(-1, &address, &worker, cfg, ConnectionCallbacks{});
+    upgrade(cfg, server, worker, conn, "", false, value);
+  }
 }
 
 TEST_CASE("A subscriber that cannot take an event does not stop fanout to the rest", "[websocket]") {
