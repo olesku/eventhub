@@ -252,6 +252,30 @@ TEST_CASE("The Accept header selects SSE without regard to case, parameters or o
   }
 }
 
+TEST_CASE("An SSE request for a badly encoded path is answered with an error", "[sse]") {
+  auto sseConfig = websocketConfig;
+  sseConfig.push_back({"enable_sse", Type::BOOL, "true", Setting::REQUIRED});
+  Config cfg(sseConfig);
+  cfg.load();
+  Server server(cfg);
+  Worker worker(&server, 1);
+  sockaddr_in address{};
+
+  for (const std::string path : {"/%", "/%zz", "/a|b"}) {
+    CAPTURE(path);
+    auto conn = std::make_shared<CapturedConnection>(-1, &address, &worker, cfg, ConnectionCallbacks{});
+    http::Parser parser({[&](const http::Request& request) {
+      http::Handler::handleRequest(HandlerContext(cfg, &server, &worker, conn), request);
+    }, {}});
+    const auto wire = "GET " + path + " HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n";
+
+    REQUIRE_NOTHROW(parser.parse(wire.data(), wire.size()));
+    REQUIRE_FALSE(conn->writes.empty());
+    CHECK(conn->writes.front().rfind("HTTP/1.1 404", 0) == 0);
+    CHECK(conn->isShutdown());
+  }
+}
+
 TEST_CASE("A subscriber that cannot take an event does not stop fanout to the rest", "[websocket]") {
   Config cfg(websocketConfig);
   cfg.load();

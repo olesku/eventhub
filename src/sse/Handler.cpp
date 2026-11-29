@@ -31,7 +31,8 @@ void Handler::handleRequest(HandlerContext& ctx, const http::Request& request) {
   auto limitStr    = request.queryParameter("limit");
   long long limit  = ctx.server()->config().get<int>("max_cache_request_limit");
 
-  if (path.at(0) == '/') {
+  // uriDecode() returns an empty string for a path it cannot decode.
+  if (!path.empty() && path.at(0) == '/') {
     path = path.substr(1, std::string::npos);
   }
 
