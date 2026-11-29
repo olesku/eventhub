@@ -383,8 +383,8 @@ TEST_CASE("Metrics count WebSocket bytes on the wire and uncompressed", "[websoc
   auto sentWire = metrics.websocket_sent_bytes.load();
   auto sentUncompressed = metrics.websocket_sent_uncompressed_bytes.load();
   const std::string reply(2000, 'y');
-  websocket::Response::sendCompressibleText(*compressed, reply);
-  websocket::Response::sendCompressibleText(*compressed, "x");
+  websocket::Response::sendCompressible(*compressed, reply, websocket::FrameType::TEXT_FRAME);
+  websocket::Response::sendCompressible(*compressed, "x", websocket::FrameType::TEXT_FRAME);
   REQUIRE(compressed->writes.size() == 3);
   CHECK(metrics.websocket_sent_bytes == sentWire + textPayload(compressed->writes[1], true).size() + 1);
   CHECK(metrics.websocket_sent_uncompressed_bytes == sentUncompressed + reply.size() + 1);
@@ -459,7 +459,7 @@ TEST_CASE("WebSocket eventlog compresses only when negotiated and beneficial", "
   CHECK(items.at(0).at("message") == message);
 
   // Even on a negotiated connection, a payload that doesn't shrink stays plain.
-  websocket::Response::sendCompressibleText(*compressed, "x");
+  websocket::Response::sendCompressible(*compressed, "x", websocket::FrameType::TEXT_FRAME);
   REQUIRE(compressed->writes.size() == 2);
   CHECK(textPayload(compressed->writes.back(), false) == "x");
 

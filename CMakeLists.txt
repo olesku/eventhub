@@ -18,6 +18,14 @@ set(CMAKE_C_FLAGS_DEBUG "-ggdb")
 
 OPTION(SKIP_TESTS "Skip building tests" 0)
 
+# An echo server for protocol conformance testing, see tests/harness/README.md.
+# It does nothing that Eventhub is for, so it is decided at build time and is
+# not something a running server can be configured into.
+OPTION(EVENTHUB_ECHO_MODE "Echo WebSocket messages instead of handling RPC. Not for production." OFF)
+if (EVENTHUB_ECHO_MODE)
+  add_definitions(-DEVENTHUB_ECHO_MODE)
+endif()
+
 # To detect data race with thread sanitizer, uncomment those 2 lines
 # set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fsanitize=thread")
 # set(CMAKE_LD_FLAGS "${CMAKE_CXX_FLAGS} -fsanitize=thread")
@@ -52,7 +60,8 @@ include_directories(${REDIS_PLUS_PLUS_HEADER})
 
 add_subdirectory(src)
 
-if (NOT ${SKIP_TESTS})
+# The unit tests expect RPC, which an echo build does not have.
+if (NOT ${SKIP_TESTS} AND NOT EVENTHUB_ECHO_MODE)
         add_subdirectory(tests)
         include(CTest)
         add_test(eventhub_tests eventhub_tests)

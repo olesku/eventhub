@@ -418,7 +418,7 @@ void RPCHandler::_handleEventlog(HandlerContext& ctx, jsonrpcpp::request_ptr req
       {"status", "ok"},
       {"items", items}
   };
-  websocket::Response::sendCompressibleText(*ctx.connection(), jsonrpcpp::Response(*req, result).to_json().dump());
+  websocket::Response::sendCompressible(*ctx.connection(), jsonrpcpp::Response(*req, result).to_json().dump(), websocket::FrameType::TEXT_FRAME);
 }
 
 /**

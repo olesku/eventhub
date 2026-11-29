@@ -65,6 +65,10 @@ void Server::start() {
     exit(1);
   }
 
+#ifdef EVENTHUB_ECHO_MODE
+  LOG->warn("This is an echo build for protocol testing. RPC is disabled.");
+#endif
+
   // Ignore SIGPIPE.
   signal(SIGPIPE, SIG_IGN);
 

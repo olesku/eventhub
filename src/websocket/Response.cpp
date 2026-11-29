@@ -68,22 +68,23 @@ void Response::sendData(ConnectionPtr conn, const std::string& data, FrameType f
 }
 
 /**
- * Send a text message, compressed if the client negotiated compression and
+ * Send a data message, compressed if the client negotiated compression and
  * the message gets smaller from it.
  * @param conn Connection to send to.
  * @param data Message to send.
+ * @param frameType Text or binary frame.
  */
-void Response::sendCompressibleText(Connection& conn, const std::string& data) {
+void Response::sendCompressible(Connection& conn, const std::string& data, FrameType frameType) {
   if (conn.hasWebSocketCompression()) {
     const auto compressed = compressMessage(data);
 
     if (!compressed.empty() && compressed.size() < data.size()) {
-      sendFrame(conn, FrameType::TEXT_FRAME, true, {}, compressed, data.size());
+      sendFrame(conn, frameType, true, {}, compressed, data.size());
       return;
     }
   }
 
-  sendFrame(conn, FrameType::TEXT_FRAME, false, {}, data);
+  sendFrame(conn, frameType, false, {}, data);
 }
 
 /**
