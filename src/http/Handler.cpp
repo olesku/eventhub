@@ -1,5 +1,6 @@
 #include <string.h>
 #include <openssl/sha.h>
+#include <algorithm>
 #include <sstream>
 #include <string>
 #include <memory>
@@ -29,6 +30,34 @@ namespace {
 bool isWebSocketUpgrade(const Request& request) {
   std::string upgrade = request.header("upgrade");
   return Util::strToLower(upgrade) == "websocket";
+}
+
+// Whether the Accept header asks for Server-Sent Events. Media types are
+// case-insensitive, and the header may list several of them, each with
+// parameters: "Text/Event-Stream;q=0.9, application/json". A wildcard such as
+// "*/*" does not count; the client has to name the type.
+bool acceptsEventStream(const Request& request) {
+  std::string accept = request.header("accept");
+  Util::strToLower(accept);
+
+  std::size_t start = 0;
+  while (start <= accept.size()) {
+    auto end = accept.find(',', start);
+    if (end == std::string::npos) {
+      end = accept.size();
+    }
+
+    // Drop parameters, then the whitespace around the media type.
+    const auto type  = accept.substr(start, std::min(accept.find(';', start), end) - start);
+    const auto first = type.find_first_not_of(" \t");
+    if (first != std::string::npos && type.substr(first, type.find_last_not_of(" \t") - first + 1) == "text/event-stream") {
+      return true;
+    }
+
+    start = end + 1;
+  }
+
+  return false;
 }
 
 } // namespace
@@ -118,7 +147,7 @@ void Handler::_handlePath(HandlerContext& ctx, const Request& request) {
     return;
   }
 
-  if (request.header("accept") == "text/event-stream") {
+  if (acceptsEventStream(request)) {
     if (!ctx.server()->config().get<bool>("enable_sse")) {
       _badRequest(ctx, "SSE is not enabled in this setup.", 501);
       return;

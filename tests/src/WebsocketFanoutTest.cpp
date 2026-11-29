@@ -218,6 +218,40 @@ TEST_CASE("The Upgrade header of a WebSocket handshake is matched without regard
   }
 }
 
+TEST_CASE("The Accept header selects SSE without regard to case, parameters or other listed types", "[sse]") {
+  auto sseConfig = websocketConfig;
+  sseConfig.push_back({"enable_sse", Type::BOOL, "true", Setting::REQUIRED});
+  Config cfg(sseConfig);
+  cfg.load();
+  Server server(cfg);
+  Worker worker(&server, 1);
+  sockaddr_in address{};
+
+  const auto request = [&](const std::string& accept) {
+    auto conn = std::make_shared<CapturedConnection>(-1, &address, &worker, cfg, ConnectionCallbacks{});
+    http::Parser parser({[&](const http::Request& request) {
+      http::Handler::handleRequest(HandlerContext(cfg, &server, &worker, conn), request);
+    }, {}});
+    const auto wire = "GET /sse/accept HTTP/1.1\r\nHost: localhost\r\nAccept: " + accept + "\r\n\r\n";
+    parser.parse(wire.data(), wire.size());
+    return conn;
+  };
+
+  for (const auto* accept : {"text/event-stream", "Text/Event-Stream", "text/event-stream;q=0.9",
+                             "application/json, text/event-stream", "text/event-stream , */*"}) {
+    CAPTURE(accept);
+    const auto conn = request(accept);
+    CHECK(conn->getState() == ConnectionState::SSE);
+    conn->unsubscribeAll();
+  }
+
+  // Naming another type, or only a wildcard, is not a request for SSE.
+  for (const auto* accept : {"*/*", "text/*", "text/event-streams", "application/json"}) {
+    CAPTURE(accept);
+    CHECK(request(accept)->getState() != ConnectionState::SSE);
+  }
+}
+
 TEST_CASE("A subscriber that cannot take an event does not stop fanout to the rest", "[websocket]") {
   Config cfg(websocketConfig);
   cfg.load();
