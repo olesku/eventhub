@@ -11,6 +11,7 @@ set(SOURCES
   src/UtilTest.cpp
   src/WebsocketParserTest.cpp
   src/WebsocketFanoutTest.cpp
+  src/SSLConnectionTest.cpp
   src/KVStoreTest.cpp
   src/main.cpp
 )

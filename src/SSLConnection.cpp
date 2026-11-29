@@ -4,6 +4,7 @@
 #include <openssl/ssl3.h>
 #include <spdlog/logger.h>
 #include <string.h>
+#include <algorithm>
 #include <string>
 #include <utility>
 #include <vector>
@@ -15,6 +16,12 @@
 #include "Logger.hpp"
 
 namespace eventhub {
+namespace {
+
+// Largest payload a single TLS record can carry.
+constexpr std::size_t maxRecordPayload = 16 * 1024;
+
+} // namespace
 
 SSLConnection::SSLConnection(int fd, struct sockaddr_in* csin, Worker* worker, Config& cfg,
                              ConnectionCallbacks callbacks, SSL_CTX* ctx) :
@@ -36,6 +43,10 @@ void SSLConnection::_init() {
 
   SSL_set_fd(_ssl.get(), _fd);
   SSL_set_accept_state(_ssl.get());
+
+  // An interrupted SSL_write is retried from _write_buffer, which may have been
+  // reallocated in the meantime. The bytes are the same, the address need not be.
+  SSL_set_mode(_ssl.get(), SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
 }
 
 void SSLConnection::_handshake() {
@@ -63,19 +74,33 @@ void SSLConnection::_handshake() {
   _ssl_handshake_retries++;
 }
 
+/**
+ * Write send buffer to the client.
+ * Writes until the buffer is empty or the socket is full.
+ * @return Number of bytes written, or the SSL_write result on a fatal error.
+ **/
 ssize_t SSLConnection::flushSendBuffer() {
   if (_write_buffer.empty() || isShutdown()) {
     _disableEpollOut();
     return 0;
   }
 
-  std::size_t pcktSize = _write_buffer.length() > NET_READ_BUFFER_SIZE ? NET_READ_BUFFER_SIZE : _write_buffer.length();
-  int ret               = SSL_write(_ssl.get(), _write_buffer.c_str(), pcktSize);
+  std::size_t sent = 0;
 
-  if (ret > 0) {
-    _pruneWriteBuffer(ret);
-  } else {
-    int err = SSL_get_error(_ssl.get(), ret);
+  while (sent < _write_buffer.length()) {
+    // A call that could not complete is repeated with the same bytes. The
+    // buffer only grows at the end, so the size here never shrinks.
+    const auto size = std::min(_write_buffer.length() - sent, maxRecordPayload);
+
+    ERR_clear_error();
+    const int ret = SSL_write(_ssl.get(), _write_buffer.data() + sent, static_cast<int>(size));
+
+    if (ret > 0) {
+      sent += ret;
+      continue;
+    }
+
+    const int err = SSL_get_error(_ssl.get(), ret);
 
     if (!(err == SSL_ERROR_SYSCALL && (errno == EAGAIN || errno == EWOULDBLOCK)) &&
         err != SSL_ERROR_WANT_WRITE && err != SSL_ERROR_WANT_READ) {
@@ -83,6 +108,13 @@ ssize_t SSLConnection::flushSendBuffer() {
       shutdown();
       return ret;
     }
+
+    break;
+  }
+
+  // Remove what was sent in one go, not record by record.
+  if (sent > 0) {
+    _pruneWriteBuffer(sent);
   }
 
   if (_write_buffer.empty()) {
@@ -91,7 +123,7 @@ ssize_t SSLConnection::flushSendBuffer() {
     _enableEpollOut();
   }
 
-  return ret;
+  return sent;
 }
 
 void SSLConnection::read() {
