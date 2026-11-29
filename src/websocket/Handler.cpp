@@ -23,6 +23,15 @@ namespace websocket {
  * @param ctx HandlerContext (server, worker, client).
  */
 void Handler::handleMessage(HandlerContext&& ctx, FrameType frameType, const std::string& data) {
+#ifdef EVENTHUB_ECHO_MODE
+  // Data messages are sent back as they are, which is what the Autobahn
+  // testsuite expects. Control frames behave as usual.
+  if (frameType == FrameType::TEXT_FRAME || frameType == FrameType::BINARY_FRAME) {
+    Response::sendCompressible(*ctx.connection(), data, frameType);
+    return;
+  }
+#endif
+
   switch (frameType) {
     case FrameType::TEXT_FRAME:
       _handleTextFrame(ctx, data);

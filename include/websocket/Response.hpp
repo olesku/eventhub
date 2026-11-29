@@ -12,7 +12,7 @@ namespace websocket {
 class Response final {
 public:
   static void sendData(ConnectionPtr conn, const std::string& data, FrameType frameType);
-  static void sendCompressibleText(Connection& conn, const std::string& data);
+  static void sendCompressible(Connection& conn, const std::string& data, FrameType frameType);
   static void sendEvent(Connection& conn, const jsonrpcpp::Id& id, const PublishedEvent& event);
 };
 

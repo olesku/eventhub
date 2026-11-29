@@ -172,7 +172,13 @@ int main(int argc, char** argv) {
   raiseFileDescriptorLimit();
 
   Server server(cfg);
-  server.start();
+
+  try {
+    server.start();
+  } catch (const std::exception& e) {
+    LOG->critical("Could not start: {}", e.what());
+    return 1;
+  }
 
   return 0;
 }

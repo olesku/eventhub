@@ -47,6 +47,13 @@ jobs:
         cmake -GNinja -DCMAKE_BUILD_TYPE=Release .. && \
         ninja -j0
 
+    # Only compiled, so that the code behind the flag keeps building.
+    - name: Build echo mode
+      run: |
+        mkdir -p build-echo && cd build-echo && \
+        cmake -GNinja -DCMAKE_BUILD_TYPE=Release -DEVENTHUB_ECHO_MODE=ON .. && \
+        ninja -j0
+
     - name: Start ${{ matrix.backend }}
       run: |
         docker run -d --name backend -p 6379:6379 ${{ matrix.backend }}

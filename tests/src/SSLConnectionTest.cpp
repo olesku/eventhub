@@ -6,6 +6,8 @@
 #include <unistd.h>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "catch.hpp"
 #include "Config.hpp"
@@ -67,7 +69,7 @@ struct TlsPair {
   std::shared_ptr<SSLConnection> conn;
   int clientFd = -1;
 
-  TlsPair() {
+  explicit TlsPair(ConnectionCallbacks callbacks = {}) {
     cfg.load();
     server = std::make_unique<Server>(cfg);
     worker = std::make_unique<Worker>(server.get(), 1);
@@ -77,7 +79,7 @@ struct TlsPair {
     clientFd = fds[1];
 
     sockaddr_in address{};
-    conn = std::make_shared<SSLConnection>(fds[0], &address, worker.get(), cfg, ConnectionCallbacks{}, serverCtx.get());
+    conn = std::make_shared<SSLConnection>(fds[0], &address, worker.get(), cfg, std::move(callbacks), serverCtx.get());
     client.reset(SSL_new(clientCtx.get()));
     SSL_set_fd(client.get(), clientFd);
     SSL_set_connect_state(client.get());
@@ -113,7 +115,46 @@ std::string pattern(std::size_t size, char seed) {
   return data;
 }
 
+// A masked binary frame as a client would send it. The all zero mask key leaves
+// the payload as it is.
+std::string clientFrame(const std::string& payload) {
+  REQUIRE(payload.size() > 125);
+  REQUIRE(payload.size() <= 65535);
+
+  std::string frame{'\x82', '\xfe', static_cast<char>(payload.size() >> 8), static_cast<char>(payload.size())};
+  frame.append(4, '\0');
+  return frame + payload;
+}
+
 } // namespace
+
+TEST_CASE("A TLS read handles one record at a time", "[ssl]") {
+  std::vector<std::string> messages;
+  ConnectionCallbacks callbacks;
+  callbacks.onWebSocketMessage = [&messages](Connection&, websocket::FrameType, const std::string& data) {
+    messages.push_back(data);
+  };
+  TlsPair pair(std::move(callbacks));
+  pair.conn->setState(ConnectionState::WEBSOCKET);
+
+  // Two records, each holding several frames that are larger than the read buffer.
+  std::vector<std::string> sent;
+  for (const char seed : {'a', 'q'}) {
+    std::string record;
+    for (int i = 0; i < 4; ++i) {
+      sent.push_back(pattern(2000, static_cast<char>(seed + i)));
+      record += clientFrame(sent.back());
+    }
+    REQUIRE(SSL_write(pair.client.get(), record.data(), static_cast<int>(record.size())) == static_cast<int>(record.size()));
+  }
+
+  pair.conn->read();
+  CHECK(messages.size() == 4);
+
+  pair.conn->read();
+  CHECK(messages == sent);
+  CHECK_FALSE(pair.conn->isShutdown());
+}
 
 TEST_CASE("A TLS write sends everything the socket has room for at once", "[ssl]") {
   TlsPair pair;
@@ -149,6 +190,26 @@ TEST_CASE("A TLS write interrupted by a full socket resumes after more data is q
   CHECK_FALSE(pair.conn->isShutdown());
   CHECK(received.size() == expected);
   CHECK(received == first + second);
+}
+
+TEST_CASE("A TLS connection closes once a shutdown-after-flush has been sent", "[ssl]") {
+  TlsPair pair;
+  // Larger than the socket buffer, so it cannot all be sent at once.
+  const auto message = pattern(1024 * 1024, 'a');
+
+  pair.conn->write(message);
+  pair.conn->shutdownAfterFlush();
+  REQUIRE_FALSE(pair.conn->isShutdown());
+
+  std::string received;
+  for (int i = 0; i < 100000 && received.size() < message.size() && !pair.conn->isShutdown(); ++i) {
+    pair.receive(received);
+    pair.conn->flushSendBuffer();
+  }
+  pair.receive(received); // What was still in the socket when it closed.
+
+  CHECK(received == message);
+  CHECK(pair.conn->isShutdown());
 }
 
 } // namespace eventhub
