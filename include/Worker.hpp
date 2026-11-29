@@ -41,6 +41,7 @@ public:
 
   void stop() {
     _stop_requested.set_value();
+    _wake();
   }
 
 private:
@@ -50,6 +51,8 @@ private:
 
 protected:
   virtual void _workerMain() {}
+  // Called after stop(), for a thread that waits for work to notice the request.
+  virtual void _wake() {}
 };
 
 template <class T>
@@ -65,9 +68,15 @@ public:
   }
 
   void killAndDeleteAll() {
+    // Ask all of them before waiting for any, so they stop together.
     for (auto& wrk : _workers) {
       if (wrk->thread().joinable()) {
         wrk->stop();
+      }
+    }
+
+    for (auto& wrk : _workers) {
+      if (wrk->thread().joinable()) {
         wrk->thread().join();
       }
     }

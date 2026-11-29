@@ -60,6 +60,7 @@ private:
   void _armTimerFd();
 
   void _workerMain();
+  void _wake() override { _signalWork(); }
 };
 
 } // namespace eventhub
