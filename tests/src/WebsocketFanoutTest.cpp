@@ -59,11 +59,24 @@ class CapturedConnection final : public Connection {
 public:
   using Connection::Connection;
 
-  ssize_t flushSendBuffer() override {
-    const auto size = _write_buffer.size();
-    writes.emplace_back();
-    writes.back().swap(_write_buffer);
-    return size;
+  // Collect what would have been sent, one entry per flush.
+  ssize_t _send() override {
+    std::string out;
+    struct iovec iov[64];
+
+    while (!_write_queue.empty()) {
+      const auto count = _write_queue.fill(iov, 64);
+      std::size_t size = 0;
+
+      for (std::size_t i = 0; i < count; ++i) {
+        out.append(static_cast<const char*>(iov[i].iov_base), iov[i].iov_len);
+        size += iov[i].iov_len;
+      }
+      _write_queue.consume(size);
+    }
+
+    writes.push_back(out);
+    return out.size();
   }
 
   // Hand bytes to the connection as if they had been read from the socket.

@@ -4,8 +4,10 @@
 #include <netinet/tcp.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #include <spdlog/logger.h>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -125,23 +127,6 @@ void Connection::_disableEpollOut() {
 }
 
 /**
- * Remove n bytes from the beginning og the write buffer.
- */
-std::size_t Connection::_pruneWriteBuffer(std::size_t bytes) {
-  if (_write_buffer.length() < 1) {
-    return 0;
-  }
-
-  if (bytes >= _write_buffer.length()) {
-    _write_buffer.clear();
-    return 0;
-  }
-
-  _write_buffer = _write_buffer.substr(bytes, std::string::npos);
-  return _write_buffer.length();
-}
-
-/**
  * Read from client, parse and call the correct handler.
  */
 void Connection::read() {
@@ -199,79 +184,92 @@ void Connection::write(const std::string& data) {
 }
 
 /**
- * Add several pieces of data to the send buffer as one write.
- * Either all of them are added or, if they don't fit, none and the connection
+ * Queue several pieces of data as one write, and send what the socket takes.
+ * Either all of them are queued or, if they don't fit, none and the connection
  * is shut down.
- * @param chunks Pieces to append, in order.
+ * @param chunks Pieces to copy, in order.
+ * @param body Shared data to send after the chunks, or nullptr.
  */
-void Connection::write(std::initializer_list<std::string_view> chunks) {
+void Connection::write(std::initializer_list<std::string_view> chunks, SharedPayloadPtr body) {
   std::lock_guard<std::mutex> lock(_write_lock);
 
   if (isShutdown()) {
     return;
   }
 
-  // Check that everything fits before touching the buffer. Subtracting
-  // avoids overflowing the sum.
-  auto size = _write_buffer.size();
-  for (const auto chunk : chunks) {
-    if (chunk.size() > NET_WRITE_BUFFER_MAX - size) {
-      _write_buffer.clear();
-      shutdown();
-      LOG->error("Client {} exceeded max write buffer size of {}.", getIP(), NET_WRITE_BUFFER_MAX);
-      return;
-    }
-    size += chunk.size();
+  if (!_write_queue.push(chunks, std::move(body))) {
+    _write_queue.clear();
+    shutdown();
+    LOG->error("Client {} exceeded max write buffer size of {}.", getIP(), NET_WRITE_BUFFER_MAX);
+    return;
   }
 
-  if (size > _write_buffer.capacity()) {
-    _write_buffer.reserve(size);
-  }
-
-  for (const auto chunk : chunks) {
-    if (!chunk.empty()) {
-      _write_buffer.append(chunk);
-    }
-  }
-
-  if (!_write_buffer.empty()) {
-    flushSendBuffer();
-  }
+  _flushLocked();
 }
 
 /**
- * Write send buffer to the client.
- * This function is only called when we have an EPOLLOUT event.
- **/
+ * Send queued data. Called when we have an EPOLLOUT event.
+ */
 ssize_t Connection::flushSendBuffer() {
-  if (_write_buffer.empty() || isShutdown()) {
+  std::lock_guard<std::mutex> lock(_write_lock);
+  return _flushLocked();
+}
+
+ssize_t Connection::_flushLocked() {
+  if (isShutdown()) {
     _disableEpollOut();
     return 0;
   }
 
-  ssize_t ret = ::write(_fd, _write_buffer.c_str(), _write_buffer.length());
+  const ssize_t ret = _write_queue.empty() ? 0 : _send();
 
-  if (ret <= 0) {
-    if (errno != EAGAIN && errno != EWOULDBLOCK) {
-      LOG->trace("Client {} write error: {}.", getIP(), strerror(errno));
-      shutdown();
-    } else {
-      _enableEpollOut();
-    }
-  } else if ((std::size_t)ret < _write_buffer.length()) {
-    LOG->trace("Client {} could not write() entire buffer, wrote {} of {} bytes.", getIP(), ret, _write_buffer.length());
-    _pruneWriteBuffer(ret);
-    _enableEpollOut();
-  } else {
-    _disableEpollOut();
-    _write_buffer.clear();
+  if (isShutdown()) {
+    return ret;
   }
 
-  if (_write_buffer.empty() && _is_shutdown_after_flush) {
+  if (!_write_queue.empty()) {
+    _enableEpollOut();
+    return ret;
+  }
+
+  _disableEpollOut();
+
+  if (_is_shutdown_after_flush) {
     shutdown();
   }
 
   return ret;
+}
+
+ssize_t Connection::_send() {
+  // Well below IOV_MAX, and enough for many queued messages per system call.
+  struct iovec iov[64];
+  ssize_t sent = 0;
+
+  while (!_write_queue.empty()) {
+    const auto count  = _write_queue.fill(iov, std::size(iov));
+    const ssize_t ret = ::writev(_fd, iov, static_cast<int>(count));
+
+    if (ret > 0) {
+      _write_queue.consume(ret);
+      sent += ret;
+      continue;
+    }
+
+    if (ret < 0 && errno == EINTR) {
+      continue;
+    }
+
+    if (ret < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+      LOG->trace("Client {} write error: {}.", getIP(), strerror(errno));
+      shutdown();
+      return ret;
+    }
+
+    break; // The socket is full.
+  }
+
+  return sent;
 }
 
 /**
@@ -289,7 +287,9 @@ void Connection::shutdown() {
  * written to the client.
  */
 void Connection::shutdownAfterFlush() {
-  if (_write_buffer.empty()) {
+  std::lock_guard<std::mutex> lock(_write_lock);
+
+  if (_write_queue.empty()) {
     shutdown();
     return;
   }
