@@ -59,7 +59,16 @@ class CapturedConnection final : public Connection {
 public:
   using Connection::Connection;
 
-  // Collect what would have been sent, one entry per flush.
+  // Collect what would have been sent, one entry per write to the socket.
+  ssize_t _transmit(const char* data, std::size_t size) override {
+    if (socketFull) {
+      return 0;
+    }
+
+    writes.emplace_back(data, size);
+    return size;
+  }
+
   ssize_t _send() override {
     if (socketFull) {
       return 0;
@@ -254,6 +263,44 @@ TEST_CASE("An event from a publish of maximum size fits in the write buffer", "[
   CHECK_FALSE(conn->isShutdown());
   REQUIRE(conn->writes.size() == 1);
   CHECK(conn->writes.front().size() > MAX_DATA_FRAME_SIZE);
+}
+
+TEST_CASE("A partly sent small write is finished from the queue", "[websocket]") {
+  Config cfg(websocketConfig);
+  cfg.load();
+  Server server(cfg);
+  Worker worker(&server, 1);
+  sockaddr_in address{};
+
+  int fds[2];
+  REQUIRE(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) == 0);
+  const int small = 1; // The kernel rounds this up to its minimum.
+  REQUIRE(setsockopt(fds[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) == 0);
+  auto conn = std::make_shared<Connection>(fds[0], &address, &worker, cfg, ConnectionCallbacks{});
+
+  // Writes small enough to be sent unqueued, until the socket is full and some
+  // are only partly sent or not at all.
+  std::string expected, received;
+  for (int i = 0; i < 200; ++i) {
+    const std::string chunk(1000, static_cast<char>('a' + i % 26));
+    const auto body = std::make_shared<const SharedPayload>(std::string(1000, static_cast<char>('A' + i % 26)));
+    conn->write({chunk}, body);
+    expected += chunk + body->data;
+  }
+  REQUIRE_FALSE(conn->isShutdown());
+
+  char buffer[4096];
+  ssize_t ret;
+  do {
+    while ((ret = read(fds[1], buffer, sizeof(buffer))) > 0) {
+      received.append(buffer, ret);
+    }
+    conn->flushSendBuffer();
+  } while (received.size() < expected.size() && !conn->isShutdown());
+
+  CHECK(received == expected);
+  conn.reset();
+  close(fds[1]);
 }
 
 TEST_CASE("Queued subscribers share one copy of an event, which outlives it", "[websocket]") {

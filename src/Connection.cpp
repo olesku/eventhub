@@ -7,6 +7,7 @@
 #include <sys/uio.h>
 #include <unistd.h>
 #include <spdlog/logger.h>
+#include <array>
 #include <iterator>
 #include <memory>
 #include <string>
@@ -26,6 +27,13 @@
 #include "Logger.hpp"
 
 namespace eventhub {
+namespace {
+
+// Largest write that is sent straight away, without going through the queue,
+// when nothing else is waiting.
+constexpr std::size_t unqueuedSendMax = 4096;
+
+} // namespace
 
 Connection::Connection(int fd, struct sockaddr_in* csin, Worker* worker, Config& cfg,
                        ConnectionCallbacks callbacks) :
@@ -197,14 +205,16 @@ void Connection::write(std::initializer_list<std::string_view> chunks, SharedPay
     return;
   }
 
-  if (!_write_queue.push(chunks, std::move(body))) {
-    _write_queue.clear();
-    shutdown();
-    LOG->error("Client {} exceeded max write buffer size of {}.", getIP(), NET_WRITE_BUFFER_MAX);
-    return;
-  }
+  if (!_sendUnqueued(chunks, body)) {
+    if (!_write_queue.push(chunks, std::move(body))) {
+      _write_queue.clear();
+      shutdown();
+      LOG->error("Client {} exceeded max write buffer size of {}.", getIP(), NET_WRITE_BUFFER_MAX);
+      return;
+    }
 
-  _flushLocked();
+    _flushLocked();
+  }
 }
 
 /**
@@ -215,6 +225,50 @@ ssize_t Connection::flushSendBuffer() {
   return _flushLocked();
 }
 
+/**
+ * The common case is a small message to a client that keeps up. Gathering it on
+ * the stack and writing it once costs less than queueing it: nothing is
+ * allocated, and the reference count of a body shared between threads is left
+ * alone.
+ * @return false if the write has to go through the queue.
+ */
+bool Connection::_sendUnqueued(std::initializer_list<std::string_view> chunks, const SharedPayloadPtr& body) {
+  std::size_t size = body ? body->data.size() : 0;
+  for (const auto chunk : chunks) {
+    size += chunk.size();
+  }
+
+  if (!_write_queue.empty() || size == 0 || size > unqueuedSendMax) {
+    return false;
+  }
+
+  std::array<char, unqueuedSendMax> buffer;
+  std::size_t length = 0;
+  for (const auto chunk : chunks) {
+    length += chunk.copy(buffer.data() + length, chunk.size());
+  }
+  if (body) {
+    body->data.copy(buffer.data() + length, body->data.size());
+  }
+
+  const ssize_t sent = _transmit(buffer.data(), size);
+
+  if (isShutdown()) {
+    return true;
+  }
+
+  // Queue what the socket did not take. The queue is empty, so this cannot
+  // fail. Queueing all of it and consuming the start keeps body shared, and
+  // gives a TLS retry the same bytes.
+  if (sent < static_cast<ssize_t>(size)) {
+    _write_queue.push(chunks, body);
+    _write_queue.consume(sent > 0 ? sent : 0);
+  }
+
+  _afterSend();
+  return true;
+}
+
 ssize_t Connection::_flushLocked() {
   if (isShutdown()) {
     _disableEpollOut();
@@ -223,13 +277,21 @@ ssize_t Connection::_flushLocked() {
 
   const ssize_t ret = _write_queue.empty() ? 0 : _send();
 
-  if (isShutdown()) {
-    return ret;
+  if (!isShutdown()) {
+    _afterSend();
   }
 
+  return ret;
+}
+
+/**
+ * Wait for the socket to become writable if anything is left to send, and
+ * finish a pending shutdown if not.
+ */
+void Connection::_afterSend() {
   if (!_write_queue.empty()) {
     _enableEpollOut();
-    return ret;
+    return;
   }
 
   _disableEpollOut();
@@ -237,8 +299,29 @@ ssize_t Connection::_flushLocked() {
   if (_is_shutdown_after_flush) {
     shutdown();
   }
+}
 
-  return ret;
+/**
+ * Interpret the return value of write() or writev().
+ * @return ret, 0 if nothing could be written right now, or -1 after shutting
+ *         down because of an error.
+ */
+ssize_t Connection::_socketResult(ssize_t ret) {
+  if (ret >= 0) {
+    return ret;
+  }
+
+  if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+    return 0;
+  }
+
+  LOG->trace("Client {} write error: {}.", getIP(), strerror(errno));
+  shutdown();
+  return -1;
+}
+
+ssize_t Connection::_transmit(const char* data, std::size_t size) {
+  return _socketResult(::write(_fd, data, size));
 }
 
 ssize_t Connection::_send() {
@@ -248,25 +331,14 @@ ssize_t Connection::_send() {
 
   while (!_write_queue.empty()) {
     const auto count  = _write_queue.fill(iov, std::size(iov));
-    const ssize_t ret = ::writev(_fd, iov, static_cast<int>(count));
+    const ssize_t ret = _socketResult(::writev(_fd, iov, static_cast<int>(count)));
 
-    if (ret > 0) {
-      _write_queue.consume(ret);
-      sent += ret;
-      continue;
+    if (ret <= 0) {
+      return ret < 0 ? ret : sent;
     }
 
-    if (ret < 0 && errno == EINTR) {
-      continue;
-    }
-
-    if (ret < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-      LOG->trace("Client {} write error: {}.", getIP(), strerror(errno));
-      shutdown();
-      return ret;
-    }
-
-    break; // The socket is full.
+    _write_queue.consume(ret);
+    sent += ret;
   }
 
   return sent;

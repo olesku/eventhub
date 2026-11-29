@@ -26,6 +26,7 @@ private:
   SSL_CTX* _ssl_ctx;
   unsigned int _ssl_handshake_retries;
 
+  ssize_t _transmit(const char* data, std::size_t size) override;
   ssize_t _send() override;
   void _init();
   void _handshake();

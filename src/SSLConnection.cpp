@@ -75,9 +75,29 @@ void SSLConnection::_handshake() {
   _ssl_handshake_retries++;
 }
 
+ssize_t SSLConnection::_transmit(const char* data, std::size_t size) {
+  ERR_clear_error();
+  const int ret = SSL_write(_ssl.get(), data, static_cast<int>(size));
+
+  if (ret > 0) {
+    return ret;
+  }
+
+  const int err = SSL_get_error(_ssl.get(), ret);
+
+  if ((err == SSL_ERROR_SYSCALL && (errno == EAGAIN || errno == EWOULDBLOCK)) ||
+      err == SSL_ERROR_WANT_WRITE || err == SSL_ERROR_WANT_READ) {
+    return 0;
+  }
+
+  LOG->trace("write: SSL err: {} for client {}", Util::getSSLErrorString(err), getIP());
+  shutdown();
+  return -1;
+}
+
 /**
  * Send queued data until the queue is empty or the socket is full.
- * @return Number of bytes written, or the SSL_write result on a fatal error.
+ * @return Number of bytes written, or a negative value after an error.
  **/
 ssize_t SSLConnection::_send() {
   // OpenSSL has no writev(). Writing each area by itself would give every frame
@@ -99,25 +119,14 @@ ssize_t SSLConnection::_send() {
     // A call that could not complete must be repeated with the same bytes, and
     // at least as many. Nothing is consumed until it succeeds, and the queue
     // only grows at the end, so gathering again gives just that.
-    ERR_clear_error();
-    const int ret = SSL_write(_ssl.get(), record.data(), static_cast<int>(size));
+    const ssize_t ret = _transmit(record.data(), size);
 
-    if (ret > 0) {
-      _write_queue.consume(ret);
-      sent += ret;
-      continue;
+    if (ret <= 0) {
+      return ret < 0 ? ret : sent;
     }
 
-    const int err = SSL_get_error(_ssl.get(), ret);
-
-    if (!(err == SSL_ERROR_SYSCALL && (errno == EAGAIN || errno == EWOULDBLOCK)) &&
-        err != SSL_ERROR_WANT_WRITE && err != SSL_ERROR_WANT_READ) {
-      LOG->trace("write: SSL err: {} for client {}", Util::getSSLErrorString(err), getIP());
-      shutdown();
-      return ret;
-    }
-
-    break;
+    _write_queue.consume(ret);
+    sent += ret;
   }
 
   return sent;
