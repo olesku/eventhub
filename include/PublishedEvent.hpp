@@ -3,6 +3,7 @@
 #include <mutex>
 #include <string>
 
+#include "WriteQueue.hpp"
 #include "jwt/json/json.hpp"
 
 namespace eventhub {
@@ -14,18 +15,20 @@ public:
   explicit PublishedEvent(const std::string& data) : _data(data) {}
 
   const nlohmann::json& json() const;
-  const std::string& websocketSuffix() const;
+  // The suffixes are shared so that a write queue can keep the bytes it still
+  // has to send alive without keeping the rest of the event. Never nullptr.
+  const SharedPayloadPtr& websocketSuffix() const;
   // Empty when compression failed or would not save space.
-  const std::string& compressedWebsocketSuffix() const;
+  const SharedPayloadPtr& compressedWebsocketSuffix() const;
 
 private:
   mutable std::string _data;
   mutable std::once_flag _parse_once;
   mutable nlohmann::json _json;
   mutable std::once_flag _websocket_once;
-  mutable std::string _websocket_suffix;
+  mutable SharedPayloadPtr _websocket_suffix;
   mutable std::once_flag _compression_once;
-  mutable std::string _compressed_suffix;
+  mutable SharedPayloadPtr _compressed_suffix;
 };
 
 } // namespace eventhub

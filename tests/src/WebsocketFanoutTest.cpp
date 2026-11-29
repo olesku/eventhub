@@ -61,6 +61,10 @@ public:
 
   // Collect what would have been sent, one entry per flush.
   ssize_t _send() override {
+    if (socketFull) {
+      return 0;
+    }
+
     std::string out;
     struct iovec iov[64];
 
@@ -86,6 +90,19 @@ public:
   }
 
   std::vector<std::string> writes;
+  bool socketFull = false; // Leave everything in the queue.
+
+  // Start of every area waiting to be sent.
+  std::vector<const void*> queuedAreas() const {
+    struct iovec iov[64];
+    const auto count = _write_queue.fill(iov, 64);
+    std::vector<const void*> areas;
+
+    for (std::size_t i = 0; i < count; ++i) {
+      areas.push_back(iov[i].iov_base);
+    }
+    return areas;
+  }
 };
 
 // A client text frame. The mask is all zeroes, which leaves the payload as it is.
@@ -175,7 +192,7 @@ TEST_CASE("WebSocket fanout shares compressed bytes across workers and topic mat
   // Reading the plain representations must not trigger compression.
   const PublishedEvent plainEvent(result.dump());
   CHECK(plainEvent.json() == result);
-  CHECK_FALSE(plainEvent.websocketSuffix().empty());
+  CHECK_FALSE(plainEvent.websocketSuffix()->data.empty());
   CHECK(compressionCount.load() == before);
 
   const PublishedEvent event(result.dump());
@@ -237,6 +254,40 @@ TEST_CASE("An event from a publish of maximum size fits in the write buffer", "[
   CHECK_FALSE(conn->isShutdown());
   REQUIRE(conn->writes.size() == 1);
   CHECK(conn->writes.front().size() > MAX_DATA_FRAME_SIZE);
+}
+
+TEST_CASE("Queued subscribers share one copy of an event, which outlives it", "[websocket]") {
+  Config cfg(websocketConfig);
+  cfg.load();
+  Server server(cfg);
+  Worker worker(&server, 1);
+  sockaddr_in address{};
+  auto a = std::make_shared<CapturedConnection>(-1, &address, &worker, cfg, ConnectionCallbacks{});
+  auto b = std::make_shared<CapturedConnection>(-1, &address, &worker, cfg, ConnectionCallbacks{});
+  a->socketFull = b->socketFull = true;
+
+  std::weak_ptr<const SharedPayload> suffix;
+  {
+    const nlohmann::json result = {{"id", "1-0"}, {"message", std::string(1000, 'x')}, {"topic", "t"}};
+    const PublishedEvent event(result.dump());
+    websocket::Response::sendEvent(*a, jsonrpcpp::Id(1), event);
+    websocket::Response::sendEvent(*b, jsonrpcpp::Id(2), event);
+    suffix = event.websocketSuffix();
+  }
+
+  REQUIRE_FALSE(suffix.expired()); // Held by the queues after the event is gone.
+  const void* data = suffix.lock()->data.data();
+  CHECK(a->queuedAreas().back() == data);
+  CHECK(b->queuedAreas().back() == data);
+
+  a->socketFull = false;
+  a->flushSendBuffer();
+  CHECK_FALSE(suffix.expired());
+
+  b->socketFull = false;
+  b->flushSendBuffer();
+  CHECK(suffix.expired());
+  CHECK(a->writes.front().substr(a->writes.front().find("jsonrpc")) == b->writes.front().substr(b->writes.front().find("jsonrpc")));
 }
 
 TEST_CASE("The Upgrade header of a WebSocket handshake is matched without regard to case", "[websocket]") {

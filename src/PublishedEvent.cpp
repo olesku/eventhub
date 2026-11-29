@@ -1,6 +1,8 @@
 #include "PublishedEvent.hpp"
 
+#include <memory>
 #include <string_view>
+#include <utility>
 
 #include "websocket/Compression.hpp"
 
@@ -27,7 +29,7 @@ const nlohmann::json& PublishedEvent::json() const {
  * A subscriber gets {"id":<its id> followed by this text, so the part that is
  * the same for all of them is built once.
  */
-const std::string& PublishedEvent::websocketSuffix() const {
+const SharedPayloadPtr& PublishedEvent::websocketSuffix() const {
   std::call_once(_websocket_once, [this] {
     constexpr std::string_view prefix = R"(,"jsonrpc":"2.0","result":)";
     const auto dumped                 = json().dump();
@@ -38,7 +40,7 @@ const std::string& PublishedEvent::websocketSuffix() const {
     suffix.append(dumped);
     suffix.push_back('}');
 
-    _websocket_suffix.swap(suffix);
+    _websocket_suffix = std::make_shared<const SharedPayload>(std::move(suffix));
   });
 
   return _websocket_suffix;
@@ -49,14 +51,15 @@ const std::string& PublishedEvent::websocketSuffix() const {
  * Compressed on first use and shared by every subscriber that negotiated
  * compression. Empty if compression failed or would not make it smaller.
  */
-const std::string& PublishedEvent::compressedWebsocketSuffix() const {
+const SharedPayloadPtr& PublishedEvent::compressedWebsocketSuffix() const {
   std::call_once(_compression_once, [this] {
-    const auto& suffix = websocketSuffix();
+    const auto& suffix = websocketSuffix()->data;
     auto compressed    = websocket::compressMessage(suffix);
 
-    if (compressed.size() < suffix.size()) {
-      _compressed_suffix.swap(compressed);
+    if (compressed.size() >= suffix.size()) {
+      compressed.clear();
     }
+    _compressed_suffix = std::make_shared<const SharedPayload>(std::move(compressed));
   });
 
   return _compressed_suffix;
