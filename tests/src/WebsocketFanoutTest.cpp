@@ -8,6 +8,7 @@
 #include <zlib.h>
 
 #include "catch.hpp"
+#include "Common.hpp"
 #include "Config.hpp"
 #include "ConnectionWorker.hpp"
 #include "HandlerContext.hpp"
@@ -203,6 +204,26 @@ TEST_CASE("WebSocket fanout shares compressed bytes across workers and topic mat
   first.getTopicManager()->publish("fanout/topic", nextEvent);
   second.getTopicManager()->publish("fanout/topic", nextEvent);
   CHECK(compressionCount.load() == before + 2);
+}
+
+TEST_CASE("An event from a publish of maximum size fits in the write buffer", "[websocket]") {
+  Config cfg(websocketConfig);
+  cfg.load();
+  Server server(cfg);
+  Worker worker(&server, 1);
+  sockaddr_in address{};
+  auto conn = std::make_shared<CapturedConnection>(-1, &address, &worker, cfg, ConnectionCallbacks{});
+
+  // A message as large as a whole request, so the event exceeds the request limit.
+  const nlohmann::json result = {{"id", "1700000000000-0"},
+                                 {"message", std::string(MAX_DATA_FRAME_SIZE, 'x')},
+                                 {"origin", "publisher"},
+                                 {"topic", "test/topic"}};
+  websocket::Response::sendEvent(*conn, jsonrpcpp::Id(1), PublishedEvent(result.dump()));
+
+  CHECK_FALSE(conn->isShutdown());
+  REQUIRE(conn->writes.size() == 1);
+  CHECK(conn->writes.front().size() > MAX_DATA_FRAME_SIZE);
 }
 
 TEST_CASE("The Upgrade header of a WebSocket handshake is matched without regard to case", "[websocket]") {
