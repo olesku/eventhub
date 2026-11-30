@@ -11,21 +11,19 @@ namespace eventhub::websocket {
 namespace {
 
 /**
- * Write one unfragmented frame whose payload is prefix followed by suffix and
- * then body. prefix and suffix are copied. body is shared between subscribers
- * and only referred to.
+ * Write one unfragmented frame whose payload is data followed by body. data is
+ * copied. body is shared between subscribers and only referred to.
  * @param conn Connection to write to.
  * @param type Frame opcode.
  * @param compressed Set RSV1, which marks a permessage-deflate payload.
- * @param prefix First part of the payload. Can be empty.
- * @param suffix Second part of the payload. Can be empty.
+ * @param data First part of the payload. Can be empty.
  * @param uncompressedSize Size of the payload before compression, for the
  *                         metrics. Ignored unless compressed is set.
  * @param body Shared last part of the payload, or nullptr.
  */
-void sendFrame(Connection& conn, FrameType type, bool compressed, std::string_view prefix, std::string_view suffix,
+void sendFrame(Connection& conn, FrameType type, bool compressed, std::string_view data,
                std::size_t uncompressedSize = 0, SharedPayloadPtr body = nullptr) {
-  const std::uint64_t size = prefix.size() + suffix.size() + (body ? body->data.size() : 0);
+  const std::uint64_t size = data.size() + (body ? body->data.size() : 0);
   char header[10];
 
   // FIN is always set. Server frames are not masked.
@@ -49,7 +47,7 @@ void sendFrame(Connection& conn, FrameType type, bool compressed, std::string_vi
     headerSize = 10;
   }
 
-  conn.write({std::string_view(header, headerSize), prefix, suffix}, std::move(body));
+  conn.write({std::string_view(header, headerSize), data}, std::move(body));
 
   // Only data messages count; control frames are not application data.
   if (type == FrameType::TEXT_FRAME || type == FrameType::BINARY_FRAME) {
@@ -66,7 +64,7 @@ void sendFrame(Connection& conn, FrameType type, bool compressed, std::string_vi
  * @param frameType Frame opcode.
  */
 void Response::sendData(ConnectionPtr conn, const std::string& data, FrameType frameType) {
-  sendFrame(*conn, frameType, false, {}, data);
+  sendFrame(*conn, frameType, false, data);
 }
 
 /**
@@ -81,12 +79,12 @@ void Response::sendCompressible(Connection& conn, const std::string& data, Frame
     const auto compressed = compressMessage(data);
 
     if (!compressed.empty() && compressed.size() < data.size()) {
-      sendFrame(conn, frameType, true, {}, compressed, data.size());
+      sendFrame(conn, frameType, true, compressed, data.size());
       return;
     }
   }
 
-  sendFrame(conn, frameType, false, {}, data);
+  sendFrame(conn, frameType, false, data);
 }
 
 /**
@@ -109,12 +107,12 @@ void Response::sendEvent(Connection& conn, const jsonrpcpp::Id& id, const Publis
     if (!compressed->data.empty() && compressed->data.size() + storedPrefixOverhead(prefix.size()) < suffix->data.size()) {
       // Store the subscriber-specific ID in byte-aligned blocks so every
       // subscriber can use the same compressed, context-independent suffix.
-      sendFrame(conn, FrameType::TEXT_FRAME, true, encodeStoredPrefix(prefix), {}, size, compressed);
+      sendFrame(conn, FrameType::TEXT_FRAME, true, encodeStoredPrefix(prefix), size, compressed);
       return;
     }
   }
 
-  sendFrame(conn, FrameType::TEXT_FRAME, false, prefix, {}, 0, suffix);
+  sendFrame(conn, FrameType::TEXT_FRAME, false, prefix, 0, suffix);
 }
 
 } // namespace eventhub::websocket
