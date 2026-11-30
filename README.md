@@ -10,12 +10,6 @@ It implements the [publish-subscribe pattern](https://en.wikipedia.org/wiki/Publ
 
 The key focus of the project is to deliver high performance and ease of integration.
 
-<p align="center">
-  <a href="./docs/images/grafana_dashboard.png">
-    <img alt="Eventhub Grafana dashboard" src="./docs/images/grafana_dashboard_thumb.png" />
-  </a>
-</p>
-
 ## Concepts
 
 ### Topics
