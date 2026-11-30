@@ -1,129 +1,129 @@
 <p>
-<img width="308" height="85" src="./docs/images/logo.png" />
+  <img alt="Eventhub" width="310" src="./docs/images/logo.svg" />
 </p>
 
 ![Build Status](https://github.com/olesku/eventhub/actions/workflows/build.yaml/badge.svg?branch=master)
 [![Container image on GHCR](https://img.shields.io/badge/ghcr.io-olesku%2Feventhub-blue?logo=github)](https://github.com/olesku/eventhub/pkgs/container/eventhub)
 
-Eventhub is a pub/sub over WebSocket server written in modern C++.
-It implements the [publish-subscribe pattern](https://en.wikipedia.org/wiki/Publish%E2%80%93subscribe_pattern) and concept of topics.
+Eventhub is a high-performance pub/sub server over WebSocket, written in modern C++.
+It implements the [publish-subscribe pattern](https://en.wikipedia.org/wiki/Publish%E2%80%93subscribe_pattern) and organizes messages around **topics**.
 
 The key focus of the project is to deliver high performance and ease of integration.
 
-<p align="center">
-<a href="./docs/images/grafana_dashboard.png">
-<img src="./docs/images/grafana_dashboard_thumb.png" />
-</a>
-</p>
+## Concepts
 
-# Concepts
-## Topics
+### Topics
 
-A topic is a feed name to which messages are published. Each topic can have as many subscribers and publishers as you desire. Every published message on a topic will get a distinct ID and be distributed to all clients that are subscribed to the topic or a topic pattern that matches.
+A topic is a named feed to which clients publish and subscribe. A topic can have any number of publishers and subscribers, and every message published on a topic receives a distinct ID before it is distributed to all clients subscribed to that topic or to a matching [topic pattern](#topic-patterns).
 
-A topic is segmented into paths and can contain a-Z, 0-9 and /.
+Topics are path-based and may contain `a-z`, `A-Z`, `0-9`, and `/`.
 
-### Examples ###
-* ```myTopic```
-* ```myTopic/foo/bar```
+**Examples:**
+* `myTopic`
+* `myTopic/foo/bar`
 
-## Topic patterns
+### Topic patterns
 
-A client can be subscribed to a number of distinct topics, topic patterns, or both.
-A pattern is similar to a regular expression that matches multiple topics in a single subscription.
+A client can subscribe to any number of topics, topic patterns, or both.
+A pattern works like a regular expression that matches several topics with a single subscription.
 
-*Note: Patterns is used for subscriptions only. You always have to publish to a distinct topic.*
+*Note: Patterns are only used for subscriptions. You always publish to a distinct topic.*
 
-Eventhub use the same layout for patterns as MQTT where ```+``` matches a single level and ```#``` matches multiple levels.
+Eventhub uses the same pattern layout as MQTT, where `+` matches a single level and `#` matches multiple levels.
 
-### Examples
-* ```myTopic/+/bar``` matches ```myTopic/<anything>/bar```
-* ```myTopic/#``` matches ```myTopic/<anything>```
+**Examples:**
+* `myTopic/+/bar` matches `myTopic/<anything>/bar`
+* `myTopic/#` matches `myTopic/<anything>`
 
+### Eventlog
 
-## Eventlog
-Eventhub stores all published messages into a log that can be requested by clients who want to get all events in or since a given time frame. For example if a client is disconnected it can request this log when it reconnects to get all new events since the last event that was received.
+All published messages are stored in an event log that clients can query to retrieve messages from a given time frame. For example, when a client reconnects after being disconnected, it can request the log to catch up on all events published since its last received message.
 
-## Authentication
+### Authentication
 
-When authentication is enabled Eventhub require every client to authenticate with a HS256 JWT token. The JWT token specifies which topics a client is allowed to publish and subscribe to. The token has to be hashed with the ```jwt_secret``` your Eventhub instance is configured with so it can be verified by the server.
+When authentication is enabled, every client must authenticate with an HS256 JWT token. The token defines which topics a client may publish to and subscribe from, and must be signed with the `jwt_secret` configured on your Eventhub instance so the server can verify it.
 
-Authentication token is sent to the Eventhub server either through the `Authorization` header or the ```auth``` HTTP query parameter.
+The authentication token is sent to Eventhub either through the `Authorization` header or the `auth` HTTP query parameter.
 
-**Example token**
+**Example token:**
 ```json
 {
   "sub": "user@domain.com",
-  "read": [ "topic/#", "topic2/#" ],
+  "read": [ "topic1/#", "topic2/#" ],
   "write": [ "topic1/#" ]
 }
 ```
 
-This token wil allow subscription to all channels under ```topic1``` and ```topic2``` and publish to any topic under ```topic1```.
+This token allows subscribing to all channels under `topic1` and `topic2`, and publishing to any topic under `topic1`.
 
-Eventhub does not have a interface or API to generate these tokens for you yet. So you have to generate them in your backend or through a JWT token generator like [jwt.io](https://jwt.io/).
+Eventhub does not have an API for generating these tokens yet, so you must generate them in your own backend or through a JWT generator such as [jwt.io](https://jwt.io/).
 
-## Key/value store
+Published messages can also be rate-limited per token by adding an `rlimit` field to the token; see [Rate limiting](./docs/rate-limiting.md).
 
-Most applications require some kind of state to be stored.
-Eventhub implements a simple key/value store for this purpose. This is a feature separate from the pub/sub functionality.
+### Key/value store
 
-The read/write ACL's in the JWT-token defines what keys you have access to.
+Most applications require some state to be stored.
+Eventhub includes a simple key/value store separate from the pub/sub functionality.
 
-# Clients
+The read/write ACLs defined in the JWT token determine which keys each client may access.
+
+## Clients
+
 * [JavaScript (Browser/Node.js)](https://github.com/olesku/eventhub-jsclient)
 * [Python](https://github.com/olesku/eventhub-pyclient)
 * [Swift (iOS 13+)](https://github.com/shtrihstr/EventHub)
 
-#### Implementing your own client
-Protocol specification for Eventhub is documented [here](./docs/protocol.md).
+### Implementing your own client
 
-# Running the server
+The Eventhub protocol is documented in [docs/protocol.md](./docs/protocol.md).
 
-**Eventhub depends on a Redis server with pub/sub and streams support (version 5.0 or higher).**
+## Running the server
 
-## Configuration
-Configuration file is specified using the ```--config``` command-line flag.
-Example config file can be found [here](./eventhub.conf.example).
+**Eventhub requires a Redis-compatible server with pub/sub and streams support (Redis 5.0+ or Valkey).**
 
-All configuration options can also be set using [environment variables](https://en.wikipedia.org/wiki/Environment_variable). If an option is specified in both the config file and environment variable the value from the environment will take precedence.
+### Configuration
 
-|Option name                  |Description                                    |Default value           |
-|-----------------------------|-----------------------------------------------|------------------------|
-|listen_port                  | Port to listen on                             | 8080
-|worker_threads               | Number of workers                             | 0 (number of cpu cores)
-|jwt_secret                   | JWT Token secret                              | eventhub_secret
-|redis_host                   | Redis host                                    | 127.0.0.1
-|redis_port                   | Redis port                                    | 6379
-|redis_password               | Redis password                                | None
-|redis_prefix                 | Prefix to use for all redis keys              | eventhub
-|redis_pool_size              | Number of Redis connections to use            | 5
-|max_cache_length             | Maximum records to store in eventlog          | 1000 (0 means no limit)
-|ping_interval                | Websocket ping interval                       | 30
-|handshake_timeout            | Client handshake timeout                      | 15
-|disable_auth                 | Disable client authentication                 | false
-|[enable_sse](docs/sse.md)    | Enable Server-Sent-Events support             | false
-|enable_cache                 | Enable retained cache for topics.             | false
-|prometheus_metric_prefix     | Prometheus prefix                             | eventhub
-|default_cache_ttl            | Default message TTL                           | 60
-|max_cache_request_limit      | Default returned cache result limit           | 100
-|log_level                    | Log level to use                              | info
-|enable_ssl                   | Enable SSL                                    | false
-|ssl_listen_port              | Port to listen on for SSL requests            | 8443
-|ssl_certificate              | Path to certificate for SSL                   | None
-|ssl_private_key              | Path to private key for SSL                   | None
-|ssl_ca_certificate           | Path to CA certificate                        | None
-|ssl_cert_auto_reload         | Reload ssl cert when changed on disk          | false
-|ssl_cert_check_interval      | How often to check for cert changes           | 300
-|disable_unsecure_listener    | Disable unsecure listener when ssl is enabled | false
-|enable_kvstore               | Enable key/value store functionality          | true
-|enable_compression           | Enable WebSocket permessage-deflate           | true
+Configuration is specified using the `--config` command-line flag.
+An example configuration file is available at [eventhub.conf.example](./eventhub.conf.example).
 
-## Docker
-The easiest way is to use our docker image.
+All configuration options can also be set using [environment variables](https://en.wikipedia.org/wiki/Environment_variable) (lowercase or uppercase). If an option is set in both the config file and an environment variable, the environment variable takes precedence.
 
-To run locally with authentication disabled (for test), connecting to redis on
-`my-redis-server.local`:
+| Option name | Description | Default value |
+| --- | --- | --- |
+| `listen_port` | Port to listen on | `8080` |
+| `worker_threads` | Number of worker threads | `0` (number of CPU cores) |
+| `jwt_secret` | JWT token signing secret | `FooBarBaz` |
+| `log_level` | Log level (`trace`, `debug`, `info`, `warn`, `error`) | `info` |
+| `disable_auth` | Disable client authentication | `false` |
+| `prometheus_metric_prefix` | Prefix for Prometheus metrics | `eventhub` |
+| `enable_kvstore` | Enable key/value store functionality | `true` |
+| `redis_host` | Redis host | `localhost` |
+| `redis_port` | Redis port | `6379` |
+| `redis_password` | Redis password | *(empty)* |
+| `redis_prefix` | Prefix used for all Redis keys | `eventhub` |
+| `redis_pool_size` | Number of Redis connections in pool | `5` |
+| `enable_cache` | Enable retained cache for topics | `false` |
+| `max_cache_length` | Maximum records stored in eventlog (`0` = no limit) | `1000` |
+| `max_cache_request_limit` | Default returned cache result limit | `100` |
+| `default_cache_ttl` | Default message TTL in seconds | `60` |
+| `ping_interval` | WebSocket ping interval in seconds | `30` |
+| `handshake_timeout` | Client handshake timeout in seconds | `5` |
+| [`enable_sse`](./docs/sse.md) | Enable Server-Sent Events support | `false` |
+| `enable_compression` | Enable WebSocket `permessage-deflate` compression | `true` |
+| `enable_ssl` | Enable TLS/SSL listener | `false` |
+| `ssl_listen_port` | Port to listen on for TLS/SSL requests | `8443` |
+| `ssl_certificate` | Path to TLS/SSL certificate | *(empty)* |
+| `ssl_private_key` | Path to TLS/SSL private key | *(empty)* |
+| `ssl_ca_certificate` | Path to CA certificate | *(empty)* |
+| `ssl_cert_auto_reload` | Reload TLS/SSL certificate when changed on disk | `false` |
+| `ssl_cert_check_interval` | Interval in seconds to check for certificate changes | `300` |
+| `disable_unsecure_listener` | Disable the unencrypted listener when SSL is enabled | `false` |
+
+### Docker
+
+The easiest way to get started is to use the prebuilt Docker image.
+
+To run locally with authentication disabled (for testing), connecting to Redis on `my-redis-server.local`:
 
 ```sh
 docker run --rm -e disable_auth=1 -e redis_host=my-redis-server.local -p 8080:8080 ghcr.io/olesku/eventhub:latest
@@ -131,24 +131,26 @@ docker run --rm -e disable_auth=1 -e redis_host=my-redis-server.local -p 8080:80
 
 Images are published to GitHub Container Registry as multi-arch (`linux/amd64` + `linux/arm64`) manifests at `ghcr.io/olesku/eventhub`, tagged per release (`vX.Y.Z`) with `latest` tracking the most recent stable release.
 
-The repo also contains a [docker-compose](https://docs.docker.com/compose/) file which will run both redis and eventhub for you.
-To use that run ```docker-compose up```
+The repository also includes a [docker-compose.yml](./docker-compose.yml) that starts both Redis and Eventhub:
 
-## Kubernetes (Helm)
+```sh
+docker compose up
+```
 
-A Helm chart is maintained in [`charts/eventhub`](./charts/eventhub) and published to GHCR as an OCI artifact. It deploys eventhub together with a [Valkey](https://valkey.io/) backend:
+### Kubernetes (Helm)
+
+A Helm chart is maintained in [`charts/eventhub`](./charts/eventhub) and published to GHCR as an OCI artifact. It deploys Eventhub together with a [Valkey](https://valkey.io/) backend:
 
 ```sh
 helm install my-eventhub oci://ghcr.io/olesku/charts/eventhub \
   --set-string jwtSecret.value="$(openssl rand -hex 32)"
 ```
 
-A JWT secret is required (the chart ships no default signing key). See the [chart README](./charts/eventhub/README.md) for configuration. The chart version tracks the eventhub release version.
+A JWT secret is required (the chart ships no default signing key). See the [chart README](./charts/eventhub/README.md) for configuration. The chart version tracks the Eventhub release version.
 
+### Building from source
 
-## Building yourself
-
-Required libraries:
+**Required libraries:**
 * [Spdlog](https://github.com/gabime/spdlog)
 * [Fmt](https://github.com/fmtlib/fmt)
 * [Hiredis](https://github.com/redis/hiredis)
@@ -156,13 +158,13 @@ Required libraries:
 * [OpenSSL](https://www.openssl.org/)
 * [zlib](https://zlib.net/)
 
-Required tooling:
+**Required tooling:**
 * Git
 * CMake
 * Ninja
 * Clang
 
-```
+```sh
 git clone git@github.com:olesku/eventhub.git && \
 mkdir build && \
 cd build && \
@@ -170,31 +172,15 @@ cmake -GNinja -DSKIP_TESTS=1 .. && \
 ninja
 ```
 
-## Clustering
-Eventhub has clustering capabilities, and it's easy to run multiple instances with the same datasources.
-It's using Redis for intercommunication, so the only thing you have to do is to configure each instance to use the same Redis server.
+### Clustering
 
-## Metrics
+Eventhub can run as a cluster of multiple instances sharing the same data source. Redis is used for inter-instance communication, so you only need to configure each instance to point at the same Redis server.
 
-Runtime metrics in [Prometheus](https://prometheus.io/) format is available at the `/metrics` endpoint.
-JSON is available at `/metrics?format=json`
+### Metrics
 
-WebSocket traffic is counted both as transferred and as it would have been without compression:
+Runtime metrics in [Prometheus](https://prometheus.io/) format are available at the `/metrics` endpoint.
+JSON is available at `/metrics?format=json`.
 
-| Metric                                  | Type    | Description
-|-----------------------------------------|---------|--------------------------------------------------
-|websocket_sent_bytes                     | counter | Message payload bytes sent to clients
-|websocket_sent_uncompressed_bytes        | counter | The same messages without permessage-deflate
-|websocket_received_bytes                 | counter | Message payload bytes received from clients
-|websocket_received_uncompressed_bytes    | counter | The same messages after decompression
-|websocket_connections_count              | gauge   | Connections that are WebSocket right now
-|sse_connections_count                    | gauge   | Connections that are Server-Sent Events right now
-|compression_connections_count            | gauge   | WebSocket connections that negotiated permessage-deflate
-|inflation_limit_rejected_count           | counter | Messages refused for expanding more than allowed
+## License
 
-The compression ratio for sent traffic is `rate(websocket_sent_bytes[5m]) / rate(websocket_sent_uncompressed_bytes[5m])`.
-The share of clients using compression is `compression_connections_count / websocket_connections_count`.
-The counters are per delivery, so an event sent to many subscribers counts once for each of them.
-
-# License
-Eventhub is licensed under MIT. See [LICENSE](https://github.com/olesku/eventhub/blob/LICENSE).
+Eventhub is licensed under the MIT license. See [LICENSE](./LICENSE).
