@@ -18,6 +18,10 @@ Eventhub allows you to rate limit how many messages a user/token is allowed to p
 
 You can have multiple limit configuration under ```rlimit```.
 
+Rate limits are enforced on publishing only, so a limit's topic must be
+covered by one of the token's ```write``` ACL filters; a limit on a
+read-only topic can never trigger.
+
 #### Example
 ```json
   "sub": "user@domain.com",
