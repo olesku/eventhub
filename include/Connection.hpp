@@ -17,6 +17,8 @@
 #include <vector>
 
 #include "Forward.hpp"
+#include "Common.hpp"
+#include "WriteQueue.hpp"
 #include "EventhubBase.hpp"
 #include "http/Types.hpp"
 #include "jsonrpc/jsonrpcpp.hpp"
@@ -54,9 +56,10 @@ public:
   virtual ~Connection();
 
   void write(const std::string& data);
-  void write(std::initializer_list<std::string_view> chunks);
+  // The chunks are copied. body is sent after them and only referred to.
+  void write(std::initializer_list<std::string_view> chunks, SharedPayloadPtr body = nullptr);
   virtual void read();
-  virtual ssize_t flushSendBuffer();
+  ssize_t flushSendBuffer();
 
   int addToEpoll(uint32_t epollEvents);
   int removeFromEpoll();
@@ -86,8 +89,8 @@ protected:
   int _fd;
   struct sockaddr_in _csin;
   Worker* _worker;
-  struct epoll_event _epoll_event;
-  std::string _write_buffer;
+  struct epoll_event _epoll_event{};
+  WriteQueue _write_queue{NET_WRITE_BUFFER_MAX};
   std::vector<char> _read_buffer;
   std::mutex _write_lock;
   std::mutex _subscription_list_lock;
@@ -100,11 +103,23 @@ protected:
 
   void _enableEpollOut();
   void _disableEpollOut();
-  std::size_t _pruneWriteBuffer(std::size_t bytes);
+  // The two below are how a subclass changes the way bytes get to the client.
+  // Both are called with _write_lock held and shut down on a fatal error.
+
+  // Write once. Returns the number of bytes taken, 0 if the socket is full, or
+  // a negative value after an error.
+  virtual ssize_t _transmit(const char* data, std::size_t size);
+  // Send as much of _write_queue as the socket takes, consuming what was sent.
+  virtual ssize_t _send();
   void _parseRequest(std::size_t bytesRead);
   void _countState(ConnectionState state, bool entering);
 
 private:
+  ssize_t _flushLocked();
+  bool _sendUnqueued(std::initializer_list<std::string_view> chunks, const SharedPayloadPtr& body);
+  void _afterSend();
+  ssize_t _socketResult(ssize_t ret);
+
   bool _websocket_compression = false;
   ConnectionCallbacks _callbacks;
   std::unique_ptr<http::Parser> _http_parser;

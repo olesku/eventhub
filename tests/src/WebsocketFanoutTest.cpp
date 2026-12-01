@@ -59,11 +59,37 @@ class CapturedConnection final : public Connection {
 public:
   using Connection::Connection;
 
-  ssize_t flushSendBuffer() override {
-    const auto size = _write_buffer.size();
-    writes.emplace_back();
-    writes.back().swap(_write_buffer);
+  // Collect what would have been sent, one entry per write to the socket.
+  ssize_t _transmit(const char* data, std::size_t size) override {
+    if (socketFull) {
+      return 0;
+    }
+
+    writes.emplace_back(data, size);
     return size;
+  }
+
+  ssize_t _send() override {
+    if (socketFull) {
+      return 0;
+    }
+
+    std::string out;
+    struct iovec iov[64];
+
+    while (!_write_queue.empty()) {
+      const auto count = _write_queue.fill(iov, 64);
+      std::size_t size = 0;
+
+      for (std::size_t i = 0; i < count; ++i) {
+        out.append(static_cast<const char*>(iov[i].iov_base), iov[i].iov_len);
+        size += iov[i].iov_len;
+      }
+      _write_queue.consume(size);
+    }
+
+    writes.push_back(out);
+    return out.size();
   }
 
   // Hand bytes to the connection as if they had been read from the socket.
@@ -73,6 +99,19 @@ public:
   }
 
   std::vector<std::string> writes;
+  bool socketFull = false; // Leave everything in the queue.
+
+  // Start of every area waiting to be sent.
+  std::vector<const void*> queuedAreas() const {
+    struct iovec iov[64];
+    const auto count = _write_queue.fill(iov, 64);
+    std::vector<const void*> areas;
+
+    for (std::size_t i = 0; i < count; ++i) {
+      areas.push_back(iov[i].iov_base);
+    }
+    return areas;
+  }
 };
 
 // A client text frame. The mask is all zeroes, which leaves the payload as it is.
@@ -162,7 +201,7 @@ TEST_CASE("WebSocket fanout shares compressed bytes across workers and topic mat
   // Reading the plain representations must not trigger compression.
   const PublishedEvent plainEvent(result.dump());
   CHECK(plainEvent.json() == result);
-  CHECK_FALSE(plainEvent.websocketSuffix().empty());
+  CHECK_FALSE(plainEvent.websocketSuffix()->data.empty());
   CHECK(compressionCount.load() == before);
 
   const PublishedEvent event(result.dump());
@@ -224,6 +263,78 @@ TEST_CASE("An event from a publish of maximum size fits in the write buffer", "[
   CHECK_FALSE(conn->isShutdown());
   REQUIRE(conn->writes.size() == 1);
   CHECK(conn->writes.front().size() > MAX_DATA_FRAME_SIZE);
+}
+
+TEST_CASE("A partly sent small write is finished from the queue", "[websocket]") {
+  Config cfg(websocketConfig);
+  cfg.load();
+  Server server(cfg);
+  Worker worker(&server, 1);
+  sockaddr_in address{};
+
+  int fds[2];
+  REQUIRE(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) == 0);
+  const int small = 1; // The kernel rounds this up to its minimum.
+  REQUIRE(setsockopt(fds[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) == 0);
+  auto conn = std::make_shared<Connection>(fds[0], &address, &worker, cfg, ConnectionCallbacks{});
+
+  // Writes small enough to be sent unqueued, until the socket is full and some
+  // are only partly sent or not at all.
+  std::string expected, received;
+  for (int i = 0; i < 200; ++i) {
+    const std::string chunk(1000, static_cast<char>('a' + i % 26));
+    const auto body = std::make_shared<const SharedPayload>(std::string(1000, static_cast<char>('A' + i % 26)));
+    conn->write({chunk}, body);
+    expected += chunk + body->data;
+  }
+  REQUIRE_FALSE(conn->isShutdown());
+
+  char buffer[4096];
+  ssize_t ret;
+  do {
+    while ((ret = read(fds[1], buffer, sizeof(buffer))) > 0) {
+      received.append(buffer, ret);
+    }
+    conn->flushSendBuffer();
+  } while (received.size() < expected.size() && !conn->isShutdown());
+
+  CHECK(received == expected);
+  conn.reset();
+  close(fds[1]);
+}
+
+TEST_CASE("Queued subscribers share one copy of an event, which outlives it", "[websocket]") {
+  Config cfg(websocketConfig);
+  cfg.load();
+  Server server(cfg);
+  Worker worker(&server, 1);
+  sockaddr_in address{};
+  auto a = std::make_shared<CapturedConnection>(-1, &address, &worker, cfg, ConnectionCallbacks{});
+  auto b = std::make_shared<CapturedConnection>(-1, &address, &worker, cfg, ConnectionCallbacks{});
+  a->socketFull = b->socketFull = true;
+
+  std::weak_ptr<const SharedPayload> suffix;
+  {
+    const nlohmann::json result = {{"id", "1-0"}, {"message", std::string(1000, 'x')}, {"topic", "t"}};
+    const PublishedEvent event(result.dump());
+    websocket::Response::sendEvent(*a, jsonrpcpp::Id(1), event);
+    websocket::Response::sendEvent(*b, jsonrpcpp::Id(2), event);
+    suffix = event.websocketSuffix();
+  }
+
+  REQUIRE_FALSE(suffix.expired()); // Held by the queues after the event is gone.
+  const void* data = suffix.lock()->data.data();
+  CHECK(a->queuedAreas().back() == data);
+  CHECK(b->queuedAreas().back() == data);
+
+  a->socketFull = false;
+  a->flushSendBuffer();
+  CHECK_FALSE(suffix.expired());
+
+  b->socketFull = false;
+  b->flushSendBuffer();
+  CHECK(suffix.expired());
+  CHECK(a->writes.front().substr(a->writes.front().find("jsonrpc")) == b->writes.front().substr(b->writes.front().find("jsonrpc")));
 }
 
 TEST_CASE("The Upgrade header of a WebSocket handshake is matched without regard to case", "[websocket]") {

@@ -17,8 +17,7 @@ public:
                 ConnectionCallbacks callbacks, SSL_CTX* ctx);
   ~SSLConnection();
 
-  ssize_t flushSendBuffer();
-  void read();
+  void read() override;
 
 private:
   using SSL_ptr = std::unique_ptr<SSL, decltype(&SSL_free)>;
@@ -27,6 +26,8 @@ private:
   SSL_CTX* _ssl_ctx;
   unsigned int _ssl_handshake_retries;
 
+  ssize_t _transmit(const char* data, std::size_t size) override;
+  ssize_t _send() override;
   void _init();
   void _handshake();
 };

@@ -4,6 +4,9 @@
 #include <openssl/ssl3.h>
 #include <spdlog/logger.h>
 #include <algorithm>
+#include <array>
+#include <cstring>
+#include <iterator>
 #include <string>
 #include <utility>
 
@@ -42,8 +45,8 @@ void SSLConnection::_init() {
   SSL_set_fd(_ssl.get(), _fd);
   SSL_set_accept_state(_ssl.get());
 
-  // An interrupted SSL_write is retried from _write_buffer, which may have been
-  // reallocated in the meantime. The bytes are the same, the address need not be.
+  // An interrupted SSL_write is retried with the same bytes gathered again, so
+  // the address need not be the same.
   SSL_set_mode(_ssl.get(), SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
 }
 
@@ -72,57 +75,58 @@ void SSLConnection::_handshake() {
   _ssl_handshake_retries++;
 }
 
-/**
- * Write send buffer to the client.
- * Writes until the buffer is empty or the socket is full.
- * @return Number of bytes written, or the SSL_write result on a fatal error.
- **/
-ssize_t SSLConnection::flushSendBuffer() {
-  if (_write_buffer.empty() || isShutdown()) {
-    _disableEpollOut();
+ssize_t SSLConnection::_transmit(const char* data, std::size_t size) {
+  ERR_clear_error();
+  const int ret = SSL_write(_ssl.get(), data, static_cast<int>(size));
+
+  if (ret > 0) {
+    return ret;
+  }
+
+  const int err = SSL_get_error(_ssl.get(), ret);
+
+  if ((err == SSL_ERROR_SYSCALL && (errno == EAGAIN || errno == EWOULDBLOCK)) ||
+      err == SSL_ERROR_WANT_WRITE || err == SSL_ERROR_WANT_READ) {
     return 0;
   }
 
-  std::size_t sent = 0;
+  LOG->trace("write: SSL err: {} for client {}", Util::getSSLErrorString(err), getIP());
+  shutdown();
+  return -1;
+}
 
-  while (sent < _write_buffer.length()) {
-    // A call that could not complete is repeated with the same bytes. The
-    // buffer only grows at the end, so the size here never shrinks.
-    const auto size = std::min(_write_buffer.length() - sent, maxRecordPayload);
+/**
+ * Send queued data until the queue is empty or the socket is full.
+ * @return Number of bytes written, or a negative value after an error.
+ **/
+ssize_t SSLConnection::_send() {
+  // OpenSSL has no writev(). Writing each area by itself would give every frame
+  // header a record of its own, so they are gathered into full records here.
+  thread_local std::array<char, maxRecordPayload> record;
+  struct iovec iov[64];
+  ssize_t sent = 0;
 
-    ERR_clear_error();
-    const int ret = SSL_write(_ssl.get(), _write_buffer.data() + sent, static_cast<int>(size));
+  while (!_write_queue.empty()) {
+    const auto count = _write_queue.fill(iov, std::size(iov));
+    std::size_t size = 0;
 
-    if (ret > 0) {
-      sent += ret;
-      continue;
+    for (std::size_t i = 0; i < count && size < record.size(); ++i) {
+      const auto length = std::min(iov[i].iov_len, record.size() - size);
+      std::memcpy(record.data() + size, iov[i].iov_base, length);
+      size += length;
     }
 
-    const int err = SSL_get_error(_ssl.get(), ret);
+    // A call that could not complete must be repeated with the same bytes, and
+    // at least as many. Nothing is consumed until it succeeds, and the queue
+    // only grows at the end, so gathering again gives just that.
+    const ssize_t ret = _transmit(record.data(), size);
 
-    if (!(err == SSL_ERROR_SYSCALL && (errno == EAGAIN || errno == EWOULDBLOCK)) &&
-        err != SSL_ERROR_WANT_WRITE && err != SSL_ERROR_WANT_READ) {
-      LOG->trace("write: SSL err: {} for client {}", Util::getSSLErrorString(err), getIP());
-      shutdown();
-      return ret;
+    if (ret <= 0) {
+      return ret < 0 ? ret : sent;
     }
 
-    break;
-  }
-
-  // Remove what was sent in one go, not record by record.
-  if (sent > 0) {
-    _pruneWriteBuffer(sent);
-  }
-
-  if (_write_buffer.empty()) {
-    _disableEpollOut();
-
-    if (_is_shutdown_after_flush) {
-      shutdown();
-    }
-  } else {
-    _enableEpollOut();
+    _write_queue.consume(ret);
+    sent += ret;
   }
 
   return sent;
