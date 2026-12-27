@@ -81,6 +81,7 @@ void Handler::handleRequest(HandlerContext& ctx, const http::Request& request) {
   }
 
   for (const auto& cacheItem : result) {
+    conn->rememberReplayedEvent(path, cacheItem);
     Response::sendEvent(conn, cacheItem["id"], cacheItem["message"]);
   }
 }

@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
+#include <atomic>
 #include <ctime>
 #include <functional>
 #include <initializer_list>
@@ -37,6 +38,12 @@ struct TopicSubscription {
   std::shared_ptr<Topic> topic;
   std::list<std::pair<ConnectionWeakPtr, jsonrpcpp::Id>>::iterator topicListIterator;
   jsonrpcpp::Id rpcSubscriptionRequestId;
+};
+
+// Events replayed from the cache for one subscription: ID -> content fingerprint.
+struct ReplayedEvents {
+  std::unordered_map<std::string, std::size_t> events;
+  int64_t expireAt = 0;
 };
 
 struct ConnectionCallbacks {
@@ -78,6 +85,15 @@ public:
   std::size_t unsubscribeAll();
   std::vector<std::string> listSubscriptions();
 
+  // A subscribe that asks for cached events is registered before the cache is
+  // read, so that no event is lost in between. An event published around that
+  // time can then arrive twice: from the cache and as a live event. Remember
+  // what was replayed, and let live delivery skip exactly those events.
+  void rememberReplayedEvent(const std::string& topicPattern, const nlohmann::json& event);
+  bool hasReplayedEvents() const { return _replayed_event_count.load(std::memory_order_relaxed) != 0; }
+  // True, once, if the event was replayed to this subscription a moment ago.
+  bool consumeReplayedEvent(const std::string& topicPattern, const nlohmann::json& event);
+
   void shutdownAfterFlush();
   void shutdown();
   bool isShutdown() { return _is_shutdown; }
@@ -105,6 +121,14 @@ protected:
   void _countState(ConnectionState state, bool entering);
 
 private:
+  void _forgetReplayedEvents(const std::string& topicPattern);
+
+  // Never held while calling out of the connection, so it cannot take part in
+  // a lock cycle with the topic's subscriber list.
+  std::mutex _replayed_events_lock;
+  std::unordered_map<std::string, ReplayedEvents> _replayed_events;
+  std::atomic<std::size_t> _replayed_event_count{0};
+
   bool _websocket_compression = false;
   ConnectionCallbacks _callbacks;
   std::unique_ptr<http::Parser> _http_parser;

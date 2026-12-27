@@ -487,4 +487,134 @@ TEST_CASE("WebSocket compression is not negotiated when disabled in config", "[w
   upgrade(cfg, server, worker, conn, "Sec-WebSocket-Extensions: permessage-deflate\r\n", false);
 }
 
+TEST_CASE("An event replayed from the cache is not delivered again as a live event", "[websocket][sse][replay]") {
+  Config cfg(websocketConfig);
+  cfg.load();
+  Server server(cfg);
+  Worker worker(&server, 1);
+  sockaddr_in address{};
+  auto replayed = std::make_shared<CapturedConnection>(-1, &address, &worker, cfg, ConnectionCallbacks{});
+  auto other = std::make_shared<CapturedConnection>(-1, &address, &worker, cfg, ConnectionCallbacks{});
+  auto sse = std::make_shared<CapturedConnection>(-1, &address, &worker, cfg, ConnectionCallbacks{});
+  upgrade(cfg, server, worker, replayed, "", false);
+  upgrade(cfg, server, worker, other, "", false);
+  sse->setState(ConnectionState::SSE);
+
+  const jsonrpcpp::Id filterId(1);
+  const jsonrpcpp::Id otherId(2);
+  replayed->subscribe("replay/#", filterId);
+  other->subscribe("replay/topic", otherId);
+  sse->subscribe("replay/topic", {});
+
+  const nlohmann::json cached = {{"topic", "replay/topic"}, {"id", "1700000000000-0"}, {"message", "hello"}};
+  CHECK_FALSE(replayed->hasReplayedEvents());
+  replayed->rememberReplayedEvent("replay/#", cached);
+  sse->rememberReplayedEvent("replay/topic", cached);
+  CHECK(replayed->hasReplayedEvents());
+
+  SECTION("The live copy is dropped once, for the subscriptions that got the replay") {
+    // The live copy carries the publisher's origin, which the cache item may not.
+    auto live = cached;
+    live["origin"] = "publisher";
+    worker.getTopicManager()->publish("replay/topic", PublishedEvent(live.dump()));
+
+    CHECK(replayed->writes.empty());
+    CHECK(sse->writes.empty());
+    REQUIRE(other->writes.size() == 1);
+    CHECK_FALSE(replayed->hasReplayedEvents());
+    CHECK_FALSE(sse->hasReplayedEvents());
+
+    // Only one live copy is dropped per replayed event.
+    worker.getTopicManager()->publish("replay/topic", PublishedEvent(live.dump()));
+    REQUIRE(replayed->writes.size() == 1);
+    CHECK(textPayload(replayed->writes.front(), false) == jsonrpcpp::Response(filterId, live).to_json().dump());
+    REQUIRE(sse->writes.size() == 1);
+    CHECK(sse->writes.front() == "id: 1700000000000-0\ndata: hello\n\n");
+    CHECK(other->writes.size() == 2);
+  }
+
+  SECTION("Another event is delivered, also when it shares the ID or the content") {
+    // A publisher can set the timestamp an ID is derived from, so IDs can repeat.
+    const nlohmann::json sameId = {{"topic", "replay/topic"}, {"id", "1700000000000-0"}, {"message", "other"}};
+    const nlohmann::json sameContent = {{"topic", "replay/topic"}, {"id", "1700000000000-1"}, {"message", "hello"}};
+    const nlohmann::json otherTopic = {{"topic", "replay/other"}, {"id", "1700000000000-0"}, {"message", "hello"}};
+    worker.getTopicManager()->publish("replay/topic", PublishedEvent(sameId.dump()));
+    worker.getTopicManager()->publish("replay/topic", PublishedEvent(sameContent.dump()));
+    worker.getTopicManager()->publish("replay/other", PublishedEvent(otherTopic.dump()));
+
+    CHECK(replayed->writes.size() == 3);
+    CHECK(sse->writes.size() == 2);
+    CHECK(replayed->hasReplayedEvents());
+  }
+
+  SECTION("Another subscription on the same connection still gets the event") {
+    const jsonrpcpp::Id exactId(3);
+    replayed->subscribe("replay/topic", exactId);
+    worker.getTopicManager()->publish("replay/topic", PublishedEvent(cached.dump()));
+
+    REQUIRE(replayed->writes.size() == 1);
+    CHECK(textPayload(replayed->writes.front(), false) == jsonrpcpp::Response(exactId, cached).to_json().dump());
+  }
+
+  SECTION("Unsubscribing forgets what was replayed") {
+    CHECK(replayed->unsubscribe("replay/#"));
+    CHECK_FALSE(replayed->hasReplayedEvents());
+    replayed->subscribe("replay/#", filterId);
+    worker.getTopicManager()->publish("replay/topic", PublishedEvent(cached.dump()));
+    CHECK(replayed->writes.size() == 1);
+
+    CHECK(sse->unsubscribeAll() == 1);
+    CHECK_FALSE(sse->hasReplayedEvents());
+  }
+}
+
+TEST_CASE("A subscribe that asks for cached events does not get the newest one twice", "[websocket][sse][replay]") {
+  auto replayConfig = websocketConfig;
+  replayConfig.push_back({"enable_sse", Type::BOOL, "true", Setting::REQUIRED});
+  Config cfg(replayConfig);
+  cfg.load();
+  Server server(cfg);
+  Worker worker(&server, 1);
+  sockaddr_in address{};
+
+  const std::string topic = "replay/wiring";
+  server.getRedis().connection().del({"eventhub_test:" + topic + ":cache", "eventhub_test:" + topic + ":scores"});
+  const std::string message = "cached";
+  const auto eventId = server.getRedis().cacheMessage(topic, message, "");
+  // The same event as it arrives from Redis pub/sub, after the subscribe was handled.
+  const nlohmann::json live = {{"topic", topic}, {"id", eventId}, {"message", message}};
+
+  auto websocket = std::make_shared<CapturedConnection>(-1, &address, &worker, cfg, ConnectionCallbacks{});
+  upgrade(cfg, server, worker, websocket, "", false);
+  websocket::Handler::handleMessage(HandlerContext(cfg, &server, &worker, websocket), websocket::FrameType::TEXT_FRAME,
+                                    R"({"jsonrpc":"2.0","id":5,"method":"subscribe","params":{"topic":"replay/wiring","since":1}})");
+  REQUIRE(websocket->writes.size() == 2);
+  CHECK(nlohmann::json::parse(textPayload(websocket->writes.back(), false)).at("result").at("id") == eventId);
+
+  auto sse = std::make_shared<CapturedConnection>(-1, &address, &worker, cfg, ConnectionCallbacks{});
+  http::Parser parser({[&](const http::Request& request) {
+    http::Handler::handleRequest(HandlerContext(cfg, &server, &worker, sse), request);
+  }, {}});
+  const std::string wire = "GET /replay/wiring?since=1 HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n";
+  parser.parse(wire.data(), wire.size());
+  REQUIRE(sse->getState() == ConnectionState::SSE);
+  REQUIRE_FALSE(sse->writes.empty());
+  CHECK(sse->writes.back() == "id: " + eventId + "\ndata: " + message + "\n\n");
+  const auto sseWrites = sse->writes.size();
+
+  worker.getTopicManager()->publish(topic, PublishedEvent(live.dump()));
+  CHECK(websocket->writes.size() == 2);
+  CHECK(sse->writes.size() == sseWrites);
+
+  // Later events are delivered as usual.
+  const nlohmann::json next = {{"topic", topic}, {"id", "next-event"}, {"message", "new"}};
+  worker.getTopicManager()->publish(topic, PublishedEvent(next.dump()));
+  REQUIRE(websocket->writes.size() == 3);
+  CHECK(textPayload(websocket->writes.back(), false) == jsonrpcpp::Response(jsonrpcpp::Id(5), next).to_json().dump());
+  REQUIRE(sse->writes.size() == sseWrites + 1);
+  CHECK(sse->writes.back() == "id: next-event\ndata: new\n\n");
+
+  server.getRedis().connection().del({"eventhub_test:" + topic + ":cache", "eventhub_test:" + topic + ":scores"});
+}
+
 } // namespace eventhub

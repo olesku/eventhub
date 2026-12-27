@@ -52,6 +52,11 @@ void Topic::publish(const PublishedEvent& event) {
         continue;
       }
 
+      // The subscriber got this event from the cache when it subscribed.
+      if (c->hasReplayedEvents() && c->consumeReplayedEvent(_id, jsonData)) {
+        continue;
+      }
+
       // One subscriber failing must not keep the event from the rest.
       try {
         if (c->getState() == ConnectionState::WEBSOCKET) {

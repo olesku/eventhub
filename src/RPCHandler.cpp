@@ -131,6 +131,7 @@ void RPCHandler::_sendCacheToClient(HandlerContext &ctx, jsonrpcpp::request_ptr 
       redis.getCacheSince(topic, since, limit, TopicManager::isValidTopicFilter(topic), result);
 
     for (auto& cacheItem : result) {
+      ctx.connection()->rememberReplayedEvent(topic, cacheItem);
       _sendSuccessResponse(ctx, req, cacheItem);
     }
   } catch (std::exception& e) {
