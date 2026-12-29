@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <string>
 
 #include "Logger.hpp"
@@ -26,6 +27,11 @@ static constexpr const char* WS_MAGIC_STRING = "258EAFA5-E914-47DA-95CA-C5AB0DC8
 
 // Delay metric sample rate.
 static constexpr unsigned int METRIC_DELAY_SAMPLE_RATE_MS = 5000;
+
+// How long events replayed from the cache are remembered per subscription, so
+// that a live copy of the same event that is still in flight can be dropped.
+// The live copy normally trails the cache by milliseconds.
+static constexpr int64_t REPLAY_DEDUP_WINDOW_MS = 10 * 1000;
 
 // Cache purger interval.
 static constexpr unsigned int CACHE_PURGER_INTERVAL_MS = (60 * 1000);

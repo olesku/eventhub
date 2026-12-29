@@ -22,8 +22,36 @@
 #include "websocket/Parser.hpp"
 #include "AccessController.hpp"
 #include "Logger.hpp"
+#include "Util.hpp"
 
 namespace eventhub {
+namespace {
+// Event IDs are derived from the publish timestamp, which a publisher may set
+// itself, so two different events can share an ID. Compare the content too.
+std::size_t eventFingerprint(const nlohmann::json& event) {
+  const auto hashField = [&event](const char* name) {
+    const auto it = event.find(name);
+    if (it == event.end()) {
+      return std::size_t{0};
+    }
+    if (it->is_string()) {
+      return std::hash<std::string_view>{}(it->get_ref<const std::string&>());
+    }
+    return std::hash<std::string>{}(it->dump());
+  };
+
+  const auto topic = hashField("topic");
+  return topic ^ (hashField("message") + 0x9e3779b97f4a7c15ULL + (topic << 6) + (topic >> 2));
+}
+
+const std::string* eventId(const nlohmann::json& event) {
+  const auto it = event.find("id");
+  if (it == event.end() || !it->is_string()) {
+    return nullptr;
+  }
+  return &it->get_ref<const std::string&>();
+}
+} // namespace
 
 Connection::Connection(int fd, struct sockaddr_in* csin, Worker* worker, Config& cfg,
                        ConnectionCallbacks callbacks) :
@@ -430,6 +458,7 @@ bool Connection::unsubscribe(const std::string& topicPattern) {
   }
 
   _subscribedTopics.erase(it);
+  _forgetReplayedEvents(topicPattern);
 
   return true;
 }
@@ -450,7 +479,84 @@ std::size_t Connection::unsubscribeAll() {
     it = _subscribedTopics.erase(it);
   }
 
+  {
+    std::lock_guard<std::mutex> replayLock(_replayed_events_lock);
+    _replayed_events.clear();
+    _replayed_event_count.store(0, std::memory_order_relaxed);
+  }
+
   return count;
+}
+
+/**
+ * Remember an event that was sent to this client from the cache.
+ * @param topicPattern Topic or filter of the subscription it was replayed for.
+ * @param event Event with at least an "id".
+ */
+void Connection::rememberReplayedEvent(const std::string& topicPattern, const nlohmann::json& event) {
+  const auto* id = eventId(event);
+  if (!id) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lock(_replayed_events_lock);
+  auto& replayed = _replayed_events[topicPattern];
+
+  if (replayed.events.emplace(*id, eventFingerprint(event)).second) {
+    _replayed_event_count.fetch_add(1, std::memory_order_relaxed);
+  }
+  replayed.expireAt = Util::getTimeSinceEpoch() + REPLAY_DEDUP_WINDOW_MS;
+}
+
+/**
+ * Check if a live event was already sent to this client from the cache.
+ * A match is forgotten, so only one live copy is dropped per replayed event.
+ * @param topicPattern Topic or filter of the subscription the event matched.
+ * @param event Live event.
+ * @return true if the event must not be delivered again.
+ */
+bool Connection::consumeReplayedEvent(const std::string& topicPattern, const nlohmann::json& event) {
+  std::lock_guard<std::mutex> lock(_replayed_events_lock);
+  const auto it = _replayed_events.find(topicPattern);
+  if (it == _replayed_events.end()) {
+    return false;
+  }
+
+  auto& replayed = it->second;
+  if (Util::getTimeSinceEpoch() > replayed.expireAt) {
+    _replayed_event_count.fetch_sub(replayed.events.size(), std::memory_order_relaxed);
+    _replayed_events.erase(it);
+    return false;
+  }
+
+  const auto* id = eventId(event);
+  if (!id) {
+    return false;
+  }
+
+  const auto match = replayed.events.find(*id);
+  if (match == replayed.events.end() || match->second != eventFingerprint(event)) {
+    return false;
+  }
+
+  replayed.events.erase(match);
+  _replayed_event_count.fetch_sub(1, std::memory_order_relaxed);
+  if (replayed.events.empty()) {
+    _replayed_events.erase(it);
+  }
+
+  return true;
+}
+
+void Connection::_forgetReplayedEvents(const std::string& topicPattern) {
+  std::lock_guard<std::mutex> lock(_replayed_events_lock);
+  const auto it = _replayed_events.find(topicPattern);
+  if (it == _replayed_events.end()) {
+    return;
+  }
+
+  _replayed_event_count.fetch_sub(it->second.events.size(), std::memory_order_relaxed);
+  _replayed_events.erase(it);
 }
 
 std::vector<std::string> Connection::listSubscriptions() {
